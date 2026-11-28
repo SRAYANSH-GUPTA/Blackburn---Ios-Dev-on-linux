@@ -35,7 +35,11 @@ func (a *App) macsimContext(ctx context.Context, s *Session, args ...string) (st
 func (a *App) sim(s *Session, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
-		case "stream", "touch", "tap", "key", "text":
+		case "open", "push", "privacy", "location", "ui", "statusbar", "addmedia", "cert", "container", "defaults", "pbcopy", "pbpaste", "screenshots":
+			return a.simPower(s, args)
+		case "stream":
+			return a.simStream(s, args[1:])
+		case "touch", "tap", "key", "text":
 			return a.simInteractive(s, args)
 		}
 	}

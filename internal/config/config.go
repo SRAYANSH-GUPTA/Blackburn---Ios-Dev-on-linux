@@ -40,7 +40,7 @@ type Config struct {
 	Endpoints   map[string]Endpoint `toml:"endpoints" json:"endpoints"`
 }
 
-var Modes = []string{"headless", "stream", "studio", "hybrid", "direct"}
+var Modes = []string{"headless", "studio", "hybrid", "direct"}
 
 func Normalize(s string) (string, error) {
 	switch s {
@@ -61,10 +61,9 @@ func Normalize(s string) (string, error) {
 func Defaults() Config {
 	return Config{"", "2G", 1, "headless", map[string]Profile{
 		"headless": {"local", 5120, 4, "none", "640x480", false, "slim-1x", false},
-		"stream":   {"local", 6144, 6, "browser-desktop", "1280x720", true, "slim-1x", false},
 		"studio":   {"local", 8192, 8, "native", "1920x1080", true, "slim-1x", false},
-		"hybrid":   {"lan_mac", 0, 0, "remote-stream", "", true, "dedicated", false},
-		"direct":   {"experimental_ios", 2048, 2, "provider", "", true, "dedicated", true},
+		"hybrid":   {"lan_mac", 0, 0, "native", "", true, "dedicated", false},
+		"direct":   {"experimental_ios", 2048, 2, "native", "", true, "dedicated", true},
 	}, map[string]Endpoint{"local": {"macbox", "macbox", "x86_64"}, "lan_mac": {"remote-mac", "blackburn-air", "auto"}, "experimental_ios": {"direct-ios", "", "auto"}}}
 }
 func Path() string {
@@ -140,9 +139,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("profile %s: resources out of range", name)
 		}
 		switch p.Presentation {
-		case "none", "browser-desktop", "native", "remote-stream", "provider":
+		case "none", "native":
 		default:
-			return fmt.Errorf("profile %s: unknown presentation", name)
+			return fmt.Errorf("profile %s: unknown presentation (choose none or native Wayland)", name)
 		}
 		if p.Window != (p.Presentation != "none") {
 			return fmt.Errorf("profile %s: presentation and reims_window disagree", name)

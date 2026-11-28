@@ -332,19 +332,19 @@ detect_app_dir() {
   local cands here d n
   cands=$(cd "$ROOT" && find . -maxdepth 4 \
       \( -name node_modules -o -name .git -o -name ios -o -name android \) -prune \
-      -o \( -name app.json -o -name app.config.ts -o -name app.config.js \) -exec dirname {} \; 2>/dev/null \
+      -o -name package.json -exec dirname {} \; 2>/dev/null \
     | sort -u \
     | while read -r d; do
-        grep -q '"expo"[[:space:]]*:' "$d/package.json" 2>/dev/null && printf '%s\n' "${d#./}"
+        grep -qE '"(expo|react-native)"[[:space:]]*:' "$d/package.json" 2>/dev/null && printf '%s\n' "${d#./}"
       done)
   n=$(printf '%s' "$cands" | grep -c . || true)
-  [ "$n" -gt 0 ] || { log "no Expo app found in $ROOT; set APP_DIR"; return 1; }
+  [ "$n" -gt 0 ] || { log "no React Native or Expo app found in $ROOT; set APP_DIR"; return 1; }
   if [ "$n" -gt 1 ]; then
     here=$(git rev-parse --show-prefix 2>/dev/null)
     while read -r d; do
       [ "$d" != "." ] && case "$here" in "$d"/*) printf '%s' "$d"; return 0 ;; esac
     done <<<"$cands"
-    log "several Expo apps here; set APP_DIR to one of: $(printf '%s' "$cands" | tr '\n' ' ')"
+    log "several React Native or Expo apps here; set APP_DIR to one of: $(printf '%s' "$cands" | tr '\n' ' ')"
     return 1
   fi
   printf '%s' "$cands"
@@ -360,12 +360,17 @@ sdk_major() {
 # Metro runs here, from this checkout, so saved files reach the app (Fast Refresh). The
 # simulator reaches it as 127.0.0.1:PORT on the Mac through an SSH tunnel.
 start_metro() {  # start_metro <app dir> [--go]
+  local metro=(npx expo start ${2:-} --localhost --port "$PORT")
+  if ! grep -q '"expo"[[:space:]]*:' "$1/package.json"; then
+    [ "${2:-}" != --go ] || die "MODE=go requires Expo; bare React Native needs MODE=build"
+    metro=(npx react-native start --host 127.0.0.1 --port "$PORT")
+  fi
   stop_metro
   : > "$DEV_DIR/metro.log"
   systemd-run --user --unit="$METRO_UNIT" --collect --quiet -p WorkingDirectory="$1" \
     -p StandardOutput="append:$DEV_DIR/metro.log" -p StandardError="append:$DEV_DIR/metro.log" \
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" --setenv=CI=0 --setenv=EXPO_NO_TELEMETRY=1 \
-    npx expo start ${2:-} --localhost --port "$PORT" || die "could not start Metro"
+    "${metro[@]}" || die "could not start Metro"
   for _ in $(seq 1 90); do
     curl -fsS -m 2 "http://127.0.0.1:$PORT/status" 2>/dev/null | grep -q running && break
     unit_active "$METRO_UNIT" || { tail -20 "$DEV_DIR/metro.log" >&2; die "Metro stopped"; }
@@ -398,7 +403,8 @@ build_on_mac() {  # build_on_mac <Debug|Release>
   rel="${APPDIR#.}"; rel="${rel#/}"; rel="${rel:+/$rel}"
   # A project with its own ios/ folder in git (bare React Native) is built as it is;
   # otherwise ios/ is generated on the Mac (expo prebuild) and a local one is not copied.
-  if [ -n "$(git -C "$ROOT" ls-files "${rel#/}${rel:+/}ios" | head -1)" ]; then kind=bare
+  if ! grep -q '"expo"[[:space:]]*:' "$ROOT/$APPDIR/package.json"; then kind=bare-rn
+  elif [ -n "$(git -C "$ROOT" ls-files "${rel#/}${rel:+/}ios" | head -1)" ]; then kind=bare
   else excl=(--exclude "$rel/ios/"); fi
   log "copying $ROOT to the Mac"
   on_mac "mkdir -p $src" || die "the Mac doesn't answer"
@@ -422,7 +428,10 @@ cmd_run() {
   ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside the app's git checkout"
   APPDIR=$(detect_app_dir) || exit 1
   local dir="$ROOT/$APPDIR" mode="${MODE:-build}" sdk id
-  [ -d "$dir/node_modules/expo" ] || die "install the app's dependencies here first (npm install / bun install in $dir)"
+  if [ "$mode" = go ] && ! grep -q '"expo"[[:space:]]*:' "$dir/package.json"; then
+    die "MODE=go requires Expo; bare React Native needs MODE=build"
+  fi
+  (cd "$dir" && node -e 'require.resolve("react-native/package.json")') >/dev/null 2>&1 || die "install the app's dependencies here first (npm install / bun install in $dir)"
   select_device 1
   cmd_up >/dev/null || exit 1
   case "$mode" in

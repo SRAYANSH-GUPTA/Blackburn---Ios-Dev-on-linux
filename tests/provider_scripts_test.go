@@ -116,8 +116,9 @@ func TestViewerProviderKeepsExecutionAlive(t *testing.T) {
 		ok                    bool
 	}{
 		{"local", "detach", "none", true}, {"local", "local", "native", true},
-		{"stream", "stream", "browser-desktop", true}, {"stream", "none", "none", true},
-		{"none", "stream", "none", false}, {"stream", "local", "none", false},
+		{"local", "stream", "native", false}, {"local", "browser-desktop", "native", false},
+		{"none", "none", "none", true},
+		{"none", "native", "none", false},
 	} {
 		t.Run(tc.backend+"/"+tc.target, func(t *testing.T) {
 			dir := t.TempDir()

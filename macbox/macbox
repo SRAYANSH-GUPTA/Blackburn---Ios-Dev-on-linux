@@ -128,19 +128,15 @@ cmd_view() {
     capabilities) viewer_capable && { say detach-v1; return; }; die "viewer patch missing: rebuild macbox" ;;
     get) cat "$RUN/view-state" 2>/dev/null || echo none; return ;;
     detach) target=none ;;
-    stream) target=browser-desktop ;;
     studio|local) target=native ;;
-    none|native|browser-desktop) ;;
-    *) die "usage: macbox view get|none|stream|local|capabilities" ;;
+    none|native) ;;
+    *) die "usage: macbox view get|none|native|local|capabilities (use native Wayland)" ;;
   esac
   vm_running || die "VM is not running"
   backend=$(view)
   if [ "$target" = native ]; then
     viewer_running_capable || die "running QEMU lacks native detach patch: graceful restart required"
     [ "$backend" = local ] || die "RESTART_REQUIRED: native Wayland binding"
-  elif [ "$target" = browser-desktop ]; then
-    [ "$backend" = stream ] || die "RESTART_REQUIRED: private compositor binding"
-    in_c "$REPO/container/display-up.sh" >/dev/null
   elif [ "$backend" = local ]; then
     viewer_running_capable || die "running QEMU lacks native detach patch: graceful restart required"
   fi
@@ -645,7 +641,7 @@ Setup (docs/setup.md):
 
 Day to day:
   macbox up | down | status | logs [qemu|selkies|sway]
-  macbox view get|none|local|stream    attach/detach; compositor changes require blackburn view set
+  macbox view get|none|native|local    attach/detach; compositor changes require blackburn view set
   macbox stream selkies|novnc
   macbox resolution WxH       macOS's screen size (restarts a running VM)
   macbox ssh [command]
@@ -670,7 +666,7 @@ case "$sub" in
       qemu) tail -n "${2:-50}" "$VMDIR/logs/qemu.log" ;;
       *) tail -n "${2:-50}" "$LOGS/$1.log" ;;
     esac ;;
-  view) [ "$#" -le 1 ] || die "usage: macbox view [get|none|local|stream]"; cmd_view "${1:-get}" ;;
+  view) [ "$#" -le 1 ] || die "usage: macbox view [get|none|native|local]"; cmd_view "${1:-get}" ;;
   stream) container_up || die "the container isn't running"; in_c "$REPO/container/stream-up.sh" "${1:-status}" ;;
   resolution)
     [[ "${1:-}" =~ ^[0-9]+x[0-9]+$ ]] || die "usage: macbox resolution WIDTHxHEIGHT"

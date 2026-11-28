@@ -15,12 +15,10 @@ func normalizeViewer(v string) (string, error) {
 	switch v {
 	case "none":
 		return "none", nil
-	case "browser-desktop", "stream":
-		return "browser-desktop", nil
 	case "native", "studio", "local":
 		return "native", nil
 	}
-	return "", fail("INVALID_ARGUMENT", "unknown viewer "+v+" (choose none, browser-desktop/stream, native/studio/local)", 2)
+	return "", fail("INVALID_ARGUMENT", "unknown viewer "+v+" (choose none or native Wayland (aliases studio, local))", 2)
 }
 
 func (a *App) viewer(s Session) (string, error) {
@@ -44,7 +42,7 @@ func (a *App) viewer(s Session) (string, error) {
 	// Strict parsing prevents stale/legacy provider output from being presented as fact.
 	v := strings.TrimSpace(out)
 	switch v {
-	case "none", "native", "browser-desktop":
+	case "none", "native":
 		return v, nil
 	}
 	return "", fmt.Errorf("invalid provider viewer state %q", v)
@@ -71,7 +69,7 @@ func (a *App) view(args []string) error {
 	var requested string
 	switch op {
 	case "list":
-		fmt.Fprintln(a.Out, "none\nbrowser-desktop (stream)\nnative (studio, local)")
+		fmt.Fprintln(a.Out, "none\nnative (studio, local)")
 		return nil
 	case "get":
 		s, e := a.session()

@@ -1,0 +1,12 @@
+{
+  "Simulator Target Bundle": "com.example.myapp",
+  "aps": {
+    "alert": {
+      "title": "Blackburn notification test",
+      "body": "Verify the notification service extension and app handling."
+    },
+    "badge": 1,
+    "sound": "default",
+    "mutable-content": 1
+  }
+}

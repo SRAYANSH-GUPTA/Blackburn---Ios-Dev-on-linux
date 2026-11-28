@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"blackburn/internal/asc"
 	"blackburn/internal/config"
 	"blackburn/internal/hardware"
 	"github.com/pelletier/go-toml/v2"
@@ -45,6 +46,7 @@ func Execute(ctx context.Context, args, env []string) (string, error) {
 }
 
 type App struct {
+	NewASC               func(asc.Credentials) *asc.Client
 	In                   io.Reader
 	ProbeHardware        func() (hardware.Report, error)
 	Out, Err             io.Writer
@@ -93,6 +95,20 @@ func (a *App) call(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 	defer cancel()
 	return a.Run(ctx, args, a.Env)
+}
+func (a *App) longTimeout() time.Duration {
+	if a.Timeout > 0 && a.Timeout < 10*time.Second {
+		return a.Timeout
+	}
+	if raw := a.env("BLACKBURN_TIMEOUT", ""); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	if a.Timeout > 20*time.Minute {
+		return a.Timeout
+	}
+	return 20 * time.Minute
 }
 func (a *App) json(v any) { _ = json.NewEncoder(a.Out).Encode(v) }
 func (a *App) lock() (func(), error) {
@@ -204,7 +220,7 @@ func parse(name string, args []string, setup func(*flag.FlagSet)) (*flag.FlagSet
 }
 func (a *App) dispatch(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(a.Out, "Usage: blackburn init [--auto]\n       blackburn appliance export [--output=PATH] [--compress=zstd|none]\n       blackburn appliance import FILE [--force]\n       blackburn ide <config|f5|status> [--dir=DIR] [--mode=PRESET] [--dry-run] [--json]\n       blackburn view list|get|set VIEWER [--allow-restart]|detach\n       blackburn mode [list|get|set PRESET]\n       blackburn up [--mode=PRESET]\n       blackburn down [--timeout=120s]\n       blackburn status [--json]\n       blackburn doctor [--mode=PRESET] [--json]\n       blackburn sim <up|shot|install|run|status|down|stream|touch|tap|key|text> [arguments]\n       blackburn config <get KEY|set KEY VALUE|show|validate>\nPresets: headless (agent), stream, studio (local), hybrid (remote), direct")
+		fmt.Fprintln(a.Out, "Usage: blackburn lsp|debug|preview|profile [arguments]\n       blackburn crash <list|symbolicate> [arguments]\n       blackburn kmp <info|build|run> [arguments]\n       blackburn device <list|install|run> [arguments]\n       blackburn ci init [arguments]\n       blackburn toolchain <status|sync|select|repair> [arguments]\n       blackburn rn <info|prebuild|metro|build|run> [arguments]\n       blackburn project <init|info|generate|set|capability|spm|icon|target|asset|l10n|storekit|compliance> [arguments]\n       blackburn build|test|logs [arguments]\n       blackburn signing <status|init-keychain|import-p12|sync> [arguments]\n       blackburn deploy <auth|archive|validate|upload|release|metadata|screenshots|groups|submit> [arguments]\n       blackburn init [--auto]\n       blackburn appliance export [--output=PATH] [--compress=zstd|none]\n       blackburn appliance import FILE [--force]\n       blackburn ide <config|f5|status> [--framework=auto|flutter|react-native|native] [--dir=DIR] [--mode=PRESET] [--dry-run] [--json]\n       blackburn view list|get|set VIEWER [--allow-restart]|detach\n       blackburn mode [list|get|set PRESET]\n       blackburn up [--mode=PRESET]\n       blackburn down [--timeout=120s]\n       blackburn status [--json]\n       blackburn doctor [--mode=PRESET] [--json]\n       blackburn sim <up|shot|install|run|status|down|touch|tap|key|text|open|push|privacy|location|ui|statusbar|addmedia|cert|container|defaults|pbcopy|pbpaste|screenshots> [arguments]\n       blackburn config <get KEY|set KEY VALUE|show|validate>\nPresets: headless (agent), studio (local), hybrid (remote), direct")
 		return nil
 	}
 	env, legacyErr := LegacyEnv(a.Env)
@@ -224,6 +240,26 @@ func (a *App) dispatch(args []string) error {
 	}
 	cmd := args[0]
 	args = args[1:]
+	switch cmd {
+	case "lsp", "debug", "preview":
+		return a.devx(c, cmd, args)
+	case "crash", "profile":
+		return a.diagnostics(c, cmd, args)
+	case "kmp", "device", "ci":
+		return a.ecosystem(c, cmd, args)
+	case "toolchain":
+		return a.toolchain(c, args)
+	case "rn":
+		return a.reactNative(c, args)
+	case "project":
+		return a.project(c, args)
+	case "build", "test", "logs":
+		return a.projectPipeline(c, cmd, args)
+	case "signing":
+		return a.signing(c, args)
+	case "deploy":
+		return a.deploy(c, args)
+	}
 	if cmd == "ide" {
 		return a.ide(c, args)
 	}
@@ -285,23 +321,11 @@ func (a *App) dispatch(args []string) error {
 	if cmd != "up" && cmd != "down" && cmd != "sim" {
 		return fail("INVALID_ARGUMENT", "unknown command "+cmd, 2)
 	}
-	// Streaming observes the lease without holding the operation lock for its
-	// lifetime, allowing touch/text and explicit lifecycle commands to proceed.
-	if cmd == "sim" && len(args) > 0 && args[0] == "stream" {
-		s, err := a.session()
-		if err != nil {
-			return err
-		}
-		if s.Mode == "" {
-			s = Session{Mode: m, Profile: p, Endpoint: ep}
-		}
-		return a.sim(&s, args)
-	}
 	unlock, e := a.lock()
 	if e != nil {
 		return e
 	}
-	defer unlock()
+	defer func() { unlock() }()
 	s, e := a.session()
 	if e != nil {
 		return e
@@ -327,6 +351,11 @@ func (a *App) dispatch(args []string) error {
 	}
 	if s.Mode == "" && cmd == "sim" {
 		s = Session{Mode: m, Profile: p, Endpoint: ep}
+	}
+	if cmd == "sim" && len(args) > 0 && args[0] == "stream" {
+		// A long-lived read-only stream must not block builds or simulator controls.
+		unlock()
+		unlock = func() {}
 	}
 	if cmd == "down" {
 		return a.down(s, timeout)
@@ -441,7 +470,7 @@ func (a *App) prewarm(ep config.Endpoint) error {
 		return nil
 	}
 	env := append(append([]string{}, a.Env...), "BLACKBURN_SSH_ALIAS="+ep.SSH)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	_, e = a.Run(ctx, []string{filepath.Join(a.Root, "scripts/blackburn-prewarm-metal.sh")}, env)
 	if e != nil {
@@ -538,10 +567,7 @@ func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) erro
 		return e
 	}
 	env := append(append(append([]string{}, a.Env...), tuning...), "MACBOX_HEADLESS="+strconv.FormatBool(!p.Window), "MACBOX_SSH_HOST="+ep.SSH, "MACBOX_RESOLUTION="+p.Display)
-	view := "stream"
-	if !p.Window {
-		view = "none"
-	}
+	view := "none"
 	if p.Presentation == "native" {
 		view = "local"
 	}
@@ -663,6 +689,16 @@ func (a *App) retireStoppedContainer() error {
 	_, e = a.docker("rm", a.container())
 	return e
 }
+func isShutdownDisconnect(out string, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(out + "\n" + err.Error())
+	if strings.Contains(msg, "shutdown now") || strings.Contains(msg, "system shutdown time has arrived") {
+		return true
+	}
+	return strings.Contains(msg, "exit status 255") && strings.Contains(msg, "closed by remote host")
+}
 func (a *App) down(s Session, timeout time.Duration) error {
 	if s.Endpoint.Provider == "remote-mac" {
 		if s.Device != "" {
@@ -702,7 +738,7 @@ func (a *App) down(s Session, timeout time.Duration) error {
 	if e = a.save(s); e != nil {
 		return e
 	}
-	if _, e = a.ssh(s.Endpoint, "sudo -n shutdown -h now"); e != nil {
+	if out, e := a.ssh(s.Endpoint, "sudo -n shutdown -h now"); e != nil && !isShutdownDisconnect(out, e) {
 		return e
 	}
 	deadline := time.Now().Add(timeout)
@@ -796,12 +832,6 @@ func (a *App) status(desired string, asJSON bool) error {
 		}
 	}
 	transport := "none"
-	if viewer == "browser-desktop" {
-		transport = "websocket"
-	}
-	if viewer == "remote-stream" {
-		transport = "unconfigured"
-	}
 	memory := map[string]any{"guest_allocation_mib": s.Profile.Memory, "host_available_mib": memAvailable(), "qemu_rss_mib": nil}
 	if state == "running" {
 		if out, e := a.docker("top", a.container(), "-eo", "comm,rss"); e == nil {

@@ -198,3 +198,77 @@ func TestIDEF5ArchitectureMismatchBeforeStart(t *testing.T) {
 		t.Fatal("launch published for incompatible endpoint")
 	}
 }
+
+func TestIDEMultiFrameworkIntegration(t *testing.T) {
+	for _, framework := range []string{"native", "react-native"} {
+		t.Run(framework, func(t *testing.T) {
+			a, out, calls := testApp(t)
+			dir := nativeFixture(t)
+			if framework == "react-native" {
+				dir = rnFixture(t, true)
+			}
+			for _, selector := range []string{"auto", framework} {
+				if exit := a.Main([]string{"ide", "config", "--dir=" + dir, "--framework=" + selector, "--json"}); exit != 0 {
+					t.Fatal(exit, a.Err, out.String())
+				}
+			}
+			if len(*calls) > 0 {
+				t.Fatal("generation used provider", *calls)
+			}
+			out.Reset()
+			if exit := a.Main([]string{"ide", "status", "--dir=" + dir, "--mode=headless", "--json"}); exit != 0 {
+				t.Fatal(exit, a.Err)
+			}
+			var status map[string]any
+			if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["ok"] != true || status["framework"] != framework {
+				t.Fatal(out.String(), err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".dart_tool")); !os.IsNotExist(err) {
+				t.Fatal("created Dart runtime state")
+			}
+			c := config.Defaults()
+			p := c.Profiles["headless"]
+			ep := c.Endpoints[p.Endpoint]
+			a.save(Session{Mode: "headless", Profile: p, Endpoint: ep, Stage: "SIM_READY"})
+			out.Reset()
+			if exit := a.Main([]string{"ide", "f5", "--dir=" + dir, "--framework=" + framework, "--json"}); exit != 0 {
+				t.Fatal(exit, a.Err, out.String())
+			}
+			if err := json.Unmarshal(out.Bytes(), &status); err != nil || status["device"] != "SIM-1" {
+				t.Fatal(out.String(), err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".dart_tool")); !os.IsNotExist(err) {
+				t.Fatal("created Dart runtime state")
+			}
+			os.Remove(filepath.Join(dir, ".vscode/tasks.json"))
+			out.Reset()
+			a.Main([]string{"ide", "status", "--dir=" + dir, "--json"})
+			json.Unmarshal(out.Bytes(), &status)
+			if status["ok"] != false {
+				t.Fatal("missing tasks reported healthy", out.String())
+			}
+		})
+	}
+}
+func TestIDEMultiDryRunAndExplicitFlutter(t *testing.T) {
+	for _, framework := range []string{"native", "react-native", "flutter"} {
+		a, out, calls := testApp(t)
+		dir := nativeFixture(t)
+		if framework == "react-native" {
+			dir = rnFixture(t, true)
+		} else if framework == "flutter" {
+			dir = ideProject(t)
+		}
+		if exit := a.Main([]string{"ide", "f5", "--dir=" + dir, "--framework=" + framework, "--dry-run", "--json"}); exit != 0 {
+			t.Fatal(exit, a.Err)
+		}
+		if len(*calls) > 0 || !json.Valid(out.Bytes()) {
+			t.Fatal(out.String(), *calls)
+		}
+		for _, path := range []string{a.StateDir, filepath.Join(dir, ".vscode"), filepath.Join(dir, ".dart_tool")} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("dry run wrote", path)
+			}
+		}
+	}
+}

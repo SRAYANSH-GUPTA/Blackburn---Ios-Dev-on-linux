@@ -27,7 +27,7 @@ func testApp(t *testing.T) (*App, *bytes.Buffer, *[][]string) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.HasSuffix(joined, "view get"):
-			return "browser-desktop\n", nil
+			return "native\n", nil
 		case strings.Contains(joined, "inspect"):
 			return "true\n", nil
 		case strings.Contains(joined, "reims-ctl list"):
@@ -45,7 +45,7 @@ func testApp(t *testing.T) (*App, *bytes.Buffer, *[][]string) {
 	return a, out, &calls
 }
 func TestCLIInvalidArgsNoMutation(t *testing.T) {
-	for _, args := range [][]string{{"up", "--mode=unknown"}, {"up", "--wat"}, {"up", "junk"}, {"down", "--timeout=-1s"}, {"mode", "set", "wat"}, {"mode", "set", "studio", "--apply"}, {"config", "set", "bad", "1"}, {"sim", "run"}, {"sim", "wat"}, {"bogus"}} {
+	for _, args := range [][]string{{"up", "--mode=unknown"}, {"up", "--wat"}, {"up", "junk"}, {"down", "--timeout=-1s"}, {"mode", "set", "wat"}, {"mode", "set", "studio", "--apply"}, {"config", "set", "bad", "1"}, {"sim", "run"}, {"sim", "wat"}, {"bogus"}, {"studio"}, {"up", "--mode=stream"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			a, _, calls := testApp(t)
 			if exit := a.Main(args); exit != 2 {
@@ -78,7 +78,7 @@ func TestModeAndConfigCommands(t *testing.T) {
 func TestStatusJSON(t *testing.T) {
 	a, out, _ := testApp(t)
 	c := config.Defaults()
-	_ = a.save(Session{Mode: "stream", Profile: c.Profiles["stream"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"})
+	_ = a.save(Session{Mode: "studio", Profile: c.Profiles["studio"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"})
 	if exit := a.Main([]string{"status", "--json"}); exit != 0 {
 		t.Fatal(exit)
 	}
@@ -86,7 +86,7 @@ func TestStatusJSON(t *testing.T) {
 	if e := json.Unmarshal(out.Bytes(), &v); e != nil {
 		t.Fatal(e, out.String())
 	}
-	if v["schema_version"] != float64(1) || v["running_mode"] != "stream" || v["active_simulator"] != "SIM-1" || v["view_transport"] != "websocket" {
+	if v["schema_version"] != float64(1) || v["running_mode"] != "studio" || v["active_simulator"] != "SIM-1" || v["view_transport"] != "none" {
 		t.Fatal(v)
 	}
 	if v["desired_mode"] != "headless" {
@@ -510,7 +510,7 @@ func TestHybridDownKeepsMacRunning(t *testing.T) {
 func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
 	a, _, calls := testApp(t)
 	c := config.Defaults()
-	_ = a.save(Session{Mode: "stream", Profile: c.Profiles["stream"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
+	_ = a.save(Session{Mode: "studio", Profile: c.Profiles["studio"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
 	running := true
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
 		*calls = append(*calls, args)
@@ -544,5 +544,57 @@ func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
 	last := (*calls)[len(*calls)-1]
 	if len(last) < 2 || last[1] != "rm" {
 		t.Fatal(*calls)
+	}
+}
+func TestGracefulShutdownToleratesSSHDisconnectAndLowercaseNoSuch(t *testing.T) {
+	a, _, _ := testApp(t)
+	c := config.Defaults()
+	_ = a.save(Session{Mode: "local", Profile: c.Profiles["local"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
+	running := true
+	a.Run = func(_ context.Context, args, env []string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "inspect"):
+			if !running {
+				return "Error: no such object: macbox", errors.New("exit status 1")
+			}
+			return "true", nil
+		case strings.Contains(joined, "reims-ctl list"):
+			if running {
+				return "mac running", nil
+			}
+			return "mac stopped", nil
+		case strings.Contains(joined, "shutdown -h now"):
+			running = false
+			return "Shutdown NOW!\n\nSystem shutdown time has arrived\nConnection to 127.0.0.1 closed by remote host.", errors.New("exit status 255")
+		}
+		return "", nil
+	}
+	if exit := a.Main([]string{"down"}); exit != 0 {
+		t.Fatalf("expected clean shutdown on SSH exit 255 disconnect, got exit=%d stderr=%s", exit, a.Err)
+	}
+	s, _ := a.session()
+	if s.Stage != "STOPPED" {
+		t.Fatalf("expected STOPPED stage, got %+v", s)
+	}
+}
+func TestGracefulShutdownFailsOnRealSSHError(t *testing.T) {
+	a, _, _ := testApp(t)
+	c := config.Defaults()
+	_ = a.save(Session{Mode: "local", Profile: c.Profiles["local"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
+	a.Run = func(_ context.Context, args, env []string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "inspect"):
+			return "true", nil
+		case strings.Contains(joined, "reims-ctl list"):
+			return "mac running", nil
+		case strings.Contains(joined, "shutdown -h now"):
+			return "ssh: connect to host 127.0.0.1 port 50922: Connection refused", errors.New("exit status 255")
+		}
+		return "", nil
+	}
+	if exit := a.Main([]string{"down"}); exit == 0 {
+		t.Fatal("expected non-zero exit when SSH connection is refused")
 	}
 }

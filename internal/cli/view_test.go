@@ -7,19 +7,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"blackburn/internal/config"
 )
 
 func TestViewerParsing(t *testing.T) {
-	for alias, want := range map[string]string{"none": "none", "stream": "browser-desktop", "browser-desktop": "browser-desktop", "native": "native", "studio": "native", "local": "native"} {
+	for alias, want := range map[string]string{"none": "none", "native": "native", "studio": "native", "local": "native"} {
 		got, e := normalizeViewer(alias)
 		if e != nil || got != want {
 			t.Fatalf("%s: %s %v", alias, got, e)
 		}
 	}
-	for _, args := range [][]string{{"set"}, {"set", "bad"}, {"get", "extra"}, {"detach", "--allow-restart"}, {"set", "none", "extra"}, {"--wat"}} {
+	for _, args := range [][]string{{"set"}, {"set", "bad"}, {"set", "stream"}, {"set", "browser-desktop"}, {"get", "extra"}, {"detach", "--allow-restart"}, {"set", "none", "extra"}, {"--wat"}} {
 		a, _, calls := testApp(t)
 		if exit := a.Main(append([]string{"view"}, args...)); exit != 2 {
 			t.Fatalf("%v: exit %d", args, exit)
@@ -32,10 +33,13 @@ func TestViewerParsing(t *testing.T) {
 	if a.Main([]string{"view", "list"}) != 0 {
 		t.Fatal(a.Err)
 	}
-	for _, v := range []string{"none", "browser-desktop", "stream", "native", "studio", "local"} {
+	for _, v := range []string{"none", "native", "studio", "local"} {
 		if !strings.Contains(out.String(), v) {
 			t.Fatal(out.String())
 		}
+	}
+	if out.String() != "none\nnative (studio, local)\n" {
+		t.Fatal(out.String())
 	}
 	if len(*calls) != 0 {
 		t.Fatal(*calls)
@@ -43,7 +47,7 @@ func TestViewerParsing(t *testing.T) {
 }
 
 func TestTransitionPlanning(t *testing.T) {
-	base := config.Defaults().Profiles["stream"]
+	base := config.Defaults().Profiles["studio"]
 	for _, tc := range []struct {
 		name    string
 		edit    func(*config.Profile)
@@ -52,7 +56,7 @@ func TestTransitionPlanning(t *testing.T) {
 		{"unchanged", func(*config.Profile) {}, false},
 		{"memory", func(p *config.Profile) { p.Memory++ }, true},
 		{"cpus", func(p *config.Profile) { p.CPUs++ }, true},
-		{"wayland", func(p *config.Profile) { p.Presentation = "native" }, true},
+		{"wayland", func(p *config.Profile) { p.Presentation = "none"; p.Window = false }, true},
 		{"window", func(p *config.Profile) { p.Window = false; p.Presentation = "none" }, true},
 		{"display", func(p *config.Profile) { p.Display = "640x480" }, true},
 	} {
@@ -74,6 +78,12 @@ func TestTransitionPlanning(t *testing.T) {
 
 func managedView(t *testing.T, mode string) (*App, *string, *[][]string) {
 	a, _, calls := testApp(t)
+	// A socket node exercises validation without opening a sandbox-restricted listener.
+	socket := filepath.Join(t.TempDir(), "wayland-test")
+	if err := syscall.Mknod(socket, syscall.S_IFSOCK|0600, 0); err != nil {
+		t.Fatal(err)
+	}
+	a.Env = append(a.Env, "WAYLAND_DISPLAY="+socket)
 	c := config.Defaults()
 	s := Session{Mode: mode, Profile: c.Profiles[mode], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"}
 	if e := a.save(s); e != nil {
@@ -101,7 +111,7 @@ func managedView(t *testing.T, mode string) (*App, *string, *[][]string) {
 }
 
 func TestDetachAndReattachPreserveExecution(t *testing.T) {
-	for _, mode := range []string{"stream", "studio"} {
+	for _, mode := range []string{"studio"} {
 		t.Run(mode, func(t *testing.T) {
 			a, current, calls := managedView(t, mode)
 			if a.Main([]string{"view", "detach"}) != 0 {
@@ -123,7 +133,7 @@ func TestDetachAndReattachPreserveExecution(t *testing.T) {
 					t.Fatal("execution changed", v)
 				}
 			}
-			if mode == "stream" && a.Main([]string{"view", "set", "stream"}) != 0 {
+			if a.Main([]string{"view", "set", "native"}) != 0 {
 				t.Fatal(a.Err)
 			}
 		})
@@ -131,8 +141,8 @@ func TestDetachAndReattachPreserveExecution(t *testing.T) {
 }
 
 func TestViewerStatusObservation(t *testing.T) {
-	a, current, _ := managedView(t, "stream")
-	for _, v := range []string{"none", "browser-desktop", "native"} {
+	a, current, _ := managedView(t, "studio")
+	for _, v := range []string{"none", "native"} {
 		*current = v
 		// A fresh buffer is needed for each versioned JSON response.
 		b := new(strings.Builder)
@@ -156,7 +166,7 @@ func TestViewerStatusObservation(t *testing.T) {
 
 func TestRestartPermissionAndCapabilitiesBeforeMutation(t *testing.T) {
 	a, _, calls := managedView(t, "headless")
-	if a.Main([]string{"view", "set", "stream"}) != 6 {
+	if a.Main([]string{"view", "set", "native"}) != 6 {
 		t.Fatal(a.Err)
 	}
 	for _, args := range *calls {
@@ -174,7 +184,7 @@ func TestRestartPermissionAndCapabilitiesBeforeMutation(t *testing.T) {
 }
 
 func TestLiveViewerRollback(t *testing.T) {
-	a, current, _ := managedView(t, "stream")
+	a, current, _ := managedView(t, "studio")
 	run := a.Run
 	a.Run = func(ctx context.Context, args, env []string) (string, error) {
 		if strings.HasSuffix(strings.Join(args, " "), "view none") {
@@ -186,7 +196,7 @@ func TestLiveViewerRollback(t *testing.T) {
 	if a.Main([]string{"view", "detach"}) != 5 {
 		t.Fatal(a.Err)
 	}
-	if *current != "browser-desktop" {
+	if *current != "native" {
 		t.Fatal("rollback failed", *current)
 	}
 	s, _ := a.session()
@@ -220,15 +230,15 @@ func TestGracefulViewerRestartRestoresLease(t *testing.T) {
 			return "mac stopped\n", nil
 		case strings.HasSuffix(v, "macbox/macbox up"):
 			running = true
-			*current = "browser-desktop"
+			*current = "native"
 		}
 		return run(ctx, args, env)
 	}
-	if a.Main([]string{"view", "set", "stream", "--allow-restart"}) != 0 {
+	if a.Main([]string{"view", "set", "native", "--allow-restart"}) != 0 {
 		t.Fatal(a.Err)
 	}
 	s, _ := a.session()
-	if s.Device != "SIM-1" || s.Stage != "SIM_READY" || s.Profile.Memory != 5120 || s.Profile.CPUs != 4 || s.Profile.Presentation != "browser-desktop" {
+	if s.Device != "SIM-1" || s.Stage != "SIM_READY" || s.Profile.Memory != 5120 || s.Profile.CPUs != 4 || s.Profile.Presentation != "native" {
 		t.Fatal(s)
 	}
 	all := ""
@@ -248,7 +258,7 @@ func TestGracefulViewerRestartRestoresLease(t *testing.T) {
 func TestRestartShutdownTimeoutNeverForcesOrRetries(t *testing.T) {
 	a, _, calls := managedView(t, "headless")
 	a.Timeout = 1
-	if a.Main([]string{"view", "set", "stream", "--allow-restart"}) != 5 {
+	if a.Main([]string{"view", "set", "native", "--allow-restart"}) != 5 {
 		t.Fatal(a.Err)
 	}
 	shutdowns := 0
@@ -300,7 +310,7 @@ func TestRestartFailureRecoversPreviousProfileOnce(t *testing.T) {
 		}
 		return run(ctx, args, env)
 	}
-	if a.Main([]string{"view", "set", "stream", "--allow-restart"}) != 5 {
+	if a.Main([]string{"view", "set", "native", "--allow-restart"}) != 5 {
 		t.Fatal(a.Err)
 	}
 	if starts != 2 || !running {
@@ -325,7 +335,7 @@ func TestFailedQuiesceDoesNotShutdownAgain(t *testing.T) {
 		}
 		return run(ctx, args, env)
 	}
-	if a.Main([]string{"view", "set", "stream", "--allow-restart"}) != 5 {
+	if a.Main([]string{"view", "set", "native", "--allow-restart"}) != 5 {
 		t.Fatal(a.Err)
 	}
 	for _, args := range *calls {

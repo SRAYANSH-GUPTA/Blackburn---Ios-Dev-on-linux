@@ -32,7 +32,6 @@ binary; set `BLACKBURN_ROOT` to the checkout when installing that binary elsewhe
 | Preset | Alias | Guest MiB | vCPUs | Presentation |
 | --- | --- | ---: | ---: | --- |
 | headless | agent | 5120 | 4 | Offscreen; no host compositor |
-| stream | | 6144 | 6 | Browser desktop, WebSocket |
 | studio | local | 8192 | 8 | Native Wayland desktop |
 | hybrid | remote | 0 locally | 0 locally | SSH endpoint; remote video unconfigured |
 | direct | | 2048 experimental | 2 experimental | Provider unavailable; fails before launch |
@@ -88,7 +87,7 @@ allowance + 3 GiB host reserve. Settings are applied only after observing the VM
 stopped. The previous `vm.toml` is retained as `vm.toml.blackburn-backup`.
 CPU count, memory, display resolution, QEMU offscreen display, and persistent
 `REIMS_VGPU_WINDOW` are updated without replacing other provider flags.
-Studio requires the invoking user's Wayland socket and never requests sudo.
+The local preset requires the invoking user's Wayland socket and never requests sudo.
 
 Session state, prewarm stamps, and the nonblocking operation lock live under
 `${XDG_STATE_HOME:-~/.local/state}/blackburn`. One active endpoint session is
@@ -156,22 +155,20 @@ rollback/recovery is not implemented. Graceful shutdown timeout always retains t
 ```bash
 blackburn view list
 blackburn view get
-blackburn view set stream
+blackburn view set none
 blackburn view set native --allow-restart
 blackburn view detach
 ```
 
-Targets are `none`, `browser-desktop` (`stream`), and `native` (`studio`, `local`).
+Targets are `none` and `native` (aliases `studio`, `local`).
 `set` changes presentation on the current managed local session and retains its
 memory, vCPU, display resolution, endpoint, and simulator lease. It does not apply
 another mode's resource preset or change the saved default mode. Remote and direct
 providers currently reject viewer control. `get` and `status` read provider state;
 client connection counts and actual delivered frames are not inferred from it.
 
-Detach and reattach to the existing compositor are live operations. Detaching keeps
-QEMU, CoreSimulator, private Sway, and the stream service alive. Browser connections
-do not own those processes; the supported video transport remains WebSocket.
-Switching between native and private Sway, or realizing an offscreen window,
+Detaching keeps QEMU and CoreSimulator alive. Detach and reattach to the existing
+Wayland compositor are live operations. Realizing an offscreen window
 returns `RESTART_REQUIRED` (exit 6) unless `--allow-restart` is supplied. The planner
 also treats memory/vCPU/display changes as restart-only operations.
 
@@ -199,55 +196,22 @@ safe live migration to a different compositor remain hardware validation work.
 
 Validation here covers CLI/provider fault simulations, the executable C shutdown
 callback guard, patch application, and Rust compilation. Native close with a real
-app/debug tunnel, host Wayland loss, Sway failure, encoder reconnect, and graphics
-soak tests require a rebuilt hardware VM before studio can be certified. The CLI
+app/debug tunnel, host Wayland loss and graphics
+soak tests require a rebuilt hardware VM before native presentation can be certified. The CLI
 capability marker identifies the patch set; it does not claim hardware certification.
 
-## Experimental simulator-only viewer (Phase 3)
+## Native Wayland Simulator and CLI input
 
 ```bash
-blackburn up --mode=headless
+blackburn up --mode=local --wait=simulator
+blackburn view set native
 blackburn sim up
-blackburn sim stream --port=6082 --fps=30
-# Open http://127.0.0.1:6082/ in a browser.
 ```
 
-`sim stream` serves an HTML5 canvas over HTTP and WebSocket on **loopback only**.
-It captures the leased CoreSimulator screen directly, without launching
-Simulator.app or capturing the macOS desktop. The iOS status bar/system UI may
-still appear: “app-only” means simulator framebuffer rather than desktop capture,
-not cropping iOS content. Stop with Ctrl+C. Stopping the streamer, closing the
-browser, or losing its connection does not shut down the VM, app, or simulator.
-The browser reconnects automatically. The command observes the simulator lease
-without holding the CLI operation lock, so other interaction commands remain
-available. Lease loss invalidates capture and input; restart the stream after
-acquiring a new lease.
-
-The default backend polls `xcrun simctl io UDID screenshot --type=png -` over SSH.
-`--fps` is a **capture rate limit**, between 1 and 60, not a promised delivery rate.
-Screenshot process startup, readback, PNG encoding, SSH, and browser decoding
-usually prevent 30 FPS. This is a functional screenshot fallback, not a certified
-low-latency display subscription, hardware encoder, H.264 stream, or zero-copy
-path. The existing desktop viewer remains available through `blackburn view`.
-No view transition happens automatically.
-
-The default backing scale is 1 for `slim-1x` devices. Use `--scale=2` or `--scale=3`
-when the simulator's screenshot pixels are 2x or 3x its logical point dimensions.
-The server derives the current oriented image dimensions from PNG headers and
-maps canvas coordinates through aspect-fit letterboxing and the selected scale.
-Rotation, dimension changes, or capture failure/recovery advance the stream epoch;
-input referring to an earlier epoch is rejected. Viewport coordinates are CSS
-pixels, independent of the browser's device pixel ratio.
-
-Click/touch the canvas to tap, drag to swipe between the gesture endpoints, and
-focus the canvas to type. Drag is forwarded as one simulator swipe on pointer
-release, not a continuous multi-touch HID subscription. The text field sends
-Unicode text to the simulator's focused field. Home, Enter/Return, Backspace,
-Tab, and individual characters are forwarded through agent-device; other key names
-return an unsupported-key error. Keyboard behavior depends on the guest backend
-and focused control, and agent-device failures are displayed in the viewer.
+Native Wayland presents the macOS guest and Simulator.app through the invoking user's Wayland socket. Use `headless` for automation without an interactive viewer. Mode changes that require a restart are reported explicitly; stop the incompatible session or use the supported viewer restart flow above.
 
 ```bash
+blackburn sim stream --udid=UDID --fps=24 --max-width=420 --quality=75 --dry-run --json
 blackburn sim touch 120 240              # logical simulator points
 blackburn sim tap 'label="Save"'         # agent-device selector or snapshot ref
 blackburn sim tap @e1
@@ -263,62 +227,7 @@ version (currently 0.21.31), selected UDID, and isolated session. It does not in
 `simctl touch` or `simctl key` commands. Selectors and snapshot refs follow
 [agent-device's command contract](https://agent-device.dev/docs/commands).
 
-Each viewer has a queue of at most **two frames**, dropping the oldest pending
-frame on overflow. Browser presentation acknowledgements permit only one frame
-in flight per socket; a nonresponsive viewer is disconnected after ten seconds.
-Capture pauses when no viewers are connected. The first eligible connection gets
-control; other viewers are read-only. A controller disconnect releases control;
-a waiting viewer reconnects to acquire it. CLI input is separately authorized by
-the local user and does not participate in browser controller arbitration.
-
-The HTTP listener validates loopback Host and same-origin requests. Generated
-video/control credentials are separate, scoped to this server process, and
-embedded in its local viewer. Do not publish this listener through a reverse
-proxy: LAN/TLS authentication and remote controller credentials are not implemented.
-The capture path never reads or writes the clipboard.
-
-Endpoints and wire contract:
-
-- `GET /`: embedded viewer; no external assets or dependencies.
-- `GET /health`: version, experimental flag, PNG codec, FPS limit, viewer count,
-  current sequence/epoch, queued/dropped frame counts, and last capture error.
-- `GET /frame?token=VIDEO_TOKEN`: latest PNG; 503 until a viewer causes capture,
-  or while capture has failed. Credentials come from the local viewer page.
-- `GET /ws?token=VIDEO_TOKEN&control=CONTROL_TOKEN`: protocol v1 JSON messages.
-  `hello` identifies controller ownership. `frame` contains base64 PNG, device,
-  oriented backing width/height, scale, rotation, epoch, sequence, and host-clock
-  capture/delivery timestamps. The client sends `{"type":"ack"}` after rendering
-  and `{"type":"ping"}` at least every 30 seconds. These timestamps are not
-  guest GPU capture/encode or browser presentation measurements; no cross-host
-  clock equivalence is assumed.
-- Input messages are `{"type":"input","input":{"type":"touch","epoch":1,
-  "x":25,"y":50,"view_width":100,"view_height":200}}`. `drag` also has `end_x`
-  and `end_y`; `tap`, `key`, and `text` carry their corresponding named field.
-  Input replies contain `ok` and an `error` when routing fails.
-
-To experiment with faster acquisition, set `BLACKBURN_FRAME_HELPER` to the absolute
-path of an installed **guest executable**. Its contract is `HELPER frame UDID`,
-returning one PNG on stdout and diagnostics on stderr; a helper can keep a
-persistent guest CoreSimulator display subscription behind that interface.
-Frames must already be oriented, match the selected backing scale, and remain
-below 32 MiB / 16384 pixels per dimension. If the helper fails or emits an invalid PNG, it is disabled for the rest of the
-process and capture falls back to simctl. The backend and warning are reported in
-frames, `/health`, and the viewer. Restart the streamer to retry the helper. A
-command timeout is retried on the next capture. With no helper configured, simctl
-is used directly. Private display APIs
-stay outside the host Go process. No private API helper or compatibility matrix is
-bundled or certified by this implementation.
-
-Validation covers bounded queue overload, concurrent producers/consumers, 1x/2x/3x
-coordinate mapping, rotations/letterboxing, guest command construction, CLI
-validation/device selection, HTTP/WebSocket authorization, input routing,
-controller contention, stale epochs, capture recovery, reconnect, and server
-cancellation. Run `go test -race -count=1 ./...`.
-
-Phase 3 remains **experimental** until live Simulator.app-closed navigation,
-30-minute soak/network-interruption recovery, helper/Xcode/runtime compatibility,
-and measured RAM/CPU/frame-pacing comparisons against Phase 2 are archived. Unit
-and integration tests with a simulated bridge do not certify those release gates.
+`key` accepts home, enter/return, backspace, tab, or a single character; unsupported multi-character key names are rejected. `touch X Y` performs an agent-device press at nonnegative finite logical coordinates. `tap` accepts one selector/reference; `text` accepts 1–4096 bytes. Interactive input commands do not accept `--json`.
 
 ## IDE configuration and F5 preflight (Phase 4)
 
@@ -417,8 +326,8 @@ DAP child (when Dart/Python are installed). These checks do not certify real F5
 breakpoints, exceptions, source mapping, widget hot reload, Inspector/toolbar
 support, network recovery, or xcross app/tunnel cleanup. Validate those on the
 installed xcross and each supported mode before claiming Phase 4 certification.
-A VS Code session selector/status extension and native LLDB integration remain
-separate work; this change supplies the CLI/configuration bridge.
+A VS Code session selector/status extension remains separate work. Native LLDB
+configuration and transport are described in the Wave 1–3 reference below.
 
 ## Laptop onboarding and appliances
 
@@ -454,3 +363,348 @@ Fresh hosts still need the provider runtime/container and guest SSH access.
 Hardware reports live under the Blackburn state directory as `hardware.json`
 after `init`. See [laptop optimization and packaging](BLACKBURN_LAPTOP_OPTIMIZATION_AND_PACKAGING.md)
 for the host matrix, archive format, benchmark protocol and setup prerequisites.
+
+## Toolchain, multi-framework pipelines, and App Store Connect
+
+### Host & guest toolchain (`blackburn toolchain`)
+
+```bash
+blackburn toolchain status [--mode=PRESET] [--json]
+blackburn toolchain sync [--tools] [--apple-tools] [--pool] [--xcode=XIP] [--runtime=DMG] [--download-runtime] [--dry-run] [--json]
+blackburn toolchain select /Applications/Xcode-26.6.app [--mode=PRESET] [--json]
+blackburn toolchain repair [--mode=PRESET] [--dry-run] [--json]
+```
+
+- `status` probes host tools (`bundled_xcross`, `dart`, `flutter`, `node`, `npm`, `yarn`, `pnpm`, `bun`, `rsync`, `ssh`) and guest macOS tools (`uname -m`, `xcode-select -p`, `xcodebuild -version`, Mach-O slices of `xcodebuild`, SDKs, Simulator runtimes, `swiftc`, `node`, portable `ruby`, `pod`, `xcodeproj`, `xcodegen`, `fastlane`, `altool`).
+- `select` verifies `xcodebuild` contains an `x86_64` slice when targeting an `x86_64` guest and returns exit `3` (`INCOMPATIBLE_ARCH`) before switching if pointed at an `arm64`-only Xcode (such as Xcode 27+).
+- `sync` stages local `.xip` and `.dmg` installers into `~/.macbox/downloads/` on the guest (avoiding macOS SSH TCC restrictions on `~/Downloads`) and invokes `macbox-guest` (`tools`, `apple-tools`, `xcode`, `runtime`, `pool create`).
+
+### React Native & Expo (`blackburn rn`)
+
+```bash
+blackburn rn info [--dir=DIR] [--json]
+blackburn rn prebuild [--dir=DIR] [--mode=PRESET] [--clean] [--pods] [--rn-from-source] [--dry-run] [--json]
+blackburn rn metro <start|stop|status> [--dir=DIR] [--mode=PRESET] [--port=8101] [--expo-go] [--reset-cache] [--json]
+blackburn rn build [--dir=DIR] [--mode=PRESET] [--configuration=Debug|Release] [--target=simulator|device] [--scheme=SCHEME] [--xcconfig=FILE] [--port=8101] [--rn-from-source] [--udid=UDID] [--dry-run] [--json]
+blackburn rn run [--dir=DIR] [--mode=PRESET] [--variant=debug|release|expo-go] [--port=8101] [--no-metro] [--rn-from-source] [--dry-run] [--json]
+```
+
+- Detects `expo-managed`, `expo-bare`, and `bare-rn`, package managers (`bun`, `pnpm`, `yarn`, `npm`), New Architecture, and Hermes settings.
+- `metro` persists state under `<StateDir>/rn/<projectKey>/metro.json` and spawns both the local Metro server (`npx expo start` or `npx react-native start --host 127.0.0.1`) and an SSH reverse tunnel (`-R 127.0.0.1:<port>:127.0.0.1:<port>`). Debug builds configure `RCT_jsLocation` inside the simulator to `127.0.0.1:<port>`.
+- `--rn-from-source` sets `RCT_USE_PREBUILT_RNCORE=0 RCT_USE_RN_DEP=0` for modules incompatible with prebuilt React Native Core.
+
+### Xcode-free native iOS (`blackburn project`, `build`, `test`, `logs`, `ide`)
+
+```bash
+blackburn project init <NAME> [--dir=DIR] [--template=swiftui|uikit] [--bundle-id=ID] [--team=TEAM] [--deployment-target=17.0] [--json]
+blackburn project info [--dir=DIR] [--effective] [--configuration=Debug|Release] [--sdk=iphonesimulator|iphoneos] [--scheme=SCHEME] [--mode=PRESET] [--json]
+blackburn project generate [--dir=DIR] [--sync-back] [--mode=PRESET] [--json]
+blackburn project set [--dir=DIR] [--bundle-id=...] [--display-name=...] [--version=...] [--build-number=...] [--team=...] [--deployment-target=...] [--signing-style=Automatic|Manual] [--json]
+blackburn project capability <catalog|list|add|remove> [CAPABILITY] [--dir=DIR] [--value=...] [--json]
+blackburn project spm <list|add|remove> [NAME] [--url=...] [--version=...] [--product=...] [--dir=DIR] [--json]
+blackburn project icon <PNG_1024_PATH> [--dir=DIR] [--keep-alpha] [--json]
+
+blackburn build [--dir=DIR] [--framework=auto|flutter|react-native|native] [--mode=PRESET] [--target=simulator|device] [--configuration=Debug|Release] [--scheme=SCHEME] [--udid=UDID] [--dry-run] [--json]
+blackburn test [--dir=DIR] [--mode=PRESET] [--scheme=SCHEME] [--udid=UDID] [--dry-run] [--json]
+blackburn logs [--dir=DIR] [--mode=PRESET] [--bundle-id=ID] [--udid=UDID] [--lines=N]
+blackburn ide <config|f5|status> [--framework=auto|flutter|react-native|native] [--dir=DIR] [--mode=PRESET] [--dry-run] [--json]
+```
+
+- Pure-Go XML1 plist/entitlements and `.xcconfig` editors manage `Resources/Info.plist`, `Resources/App.entitlements`, `Config/*.xcconfig`, `project.yml` SPM packages, and 9 built-in Apple capabilities (`push-notifications`, `sign-in-with-apple`, `app-groups`, `associated-domains`, `keychain-sharing`, `background-modes`, `icloud`, `healthkit`, `in-app-purchase`) without touching macOS.
+- `project icon` validates `1024x1024` PNGs and flattens alpha transparency onto an opaque white background unless `--keep-alpha` is set.
+- `ide` auto-detects Flutter, React Native, or native projects (preserving Flutter's Dart DAP shim behavior unchanged and generating `node-terminal` VS Code configurations/tasks for RN and native).
+
+### Signing and App Store Connect deployment (`blackburn signing`, `deploy`)
+
+```bash
+blackburn signing status [--keychain=blackburn-build.keychain-db] [--mode=PRESET] [--json]
+blackburn signing init-keychain [--keychain=blackburn-build.keychain-db] [--mode=PRESET] [--dry-run] [--json]
+blackburn signing import-p12 <P12_PATH> [--keychain=blackburn-build.keychain-db] [--mode=PRESET] [--dry-run] [--json]
+blackburn signing sync [--method=auto|match|sigh] [--bundle-id=ID] [--keychain=...] [--readonly] [--mode=PRESET] [--dry-run] [--json]
+
+blackburn deploy auth <set|status|verify> [--key-id=...] [--issuer-id=...] [--key-path=...] [--team-id=...] [--json]
+blackburn deploy archive [--dir=DIR] [--framework=auto|flutter|react-native|native] [--scheme=SCHEME] [--configuration=Release] [--method=app-store-connect|release-testing|debugging] [--output=DIR] [--mode=PRESET] [--dry-run] [--json]
+blackburn deploy validate <IPA_PATH> [--offline] [--dry-run] [--mode=PRESET] [--json]
+blackburn deploy upload <IPA_PATH> [--app-id=...] [--build-number=...] [--track=testflight|appstore] [--wait] [--release-notes=TEXT] [--dry-run] [--mode=PRESET] [--json]
+blackburn deploy release [--dir=DIR] [--framework=auto|flutter|react-native|native] [--track=testflight|appstore] [--bump-build] [--wait] [--release-notes=TEXT] [--output=DIR] [--mode=PRESET] [--dry-run] [--json]
+
+```
+
+- `signing init-keychain` and `import-p12` read `BLACKBURN_KEYCHAIN_PASSWORD` and `BLACKBURN_P12_PASSWORD` from the environment and pass them to the guest through ephemeral `0600` files cleaned up on `EXIT`.
+- `deploy auth` stores `~/.config/blackburn/asc.toml` (`0600`, overridable via `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_PATH`, `APPLE_TEAM_ID`) and signs pure-Go ES256 (`R||S`) JWTs for App Store Connect API v1 verification and build polling.
+- `deploy validate` inspects `.ipa` archives locally on Linux (`arm64` + `PLATFORM_IOS` Mach-O check, `embedded.mobileprovision`, `Info.plist`, icon alpha check) before running remote `xcrun altool --validate-app`, returning exit `3` (`INCOMPATIBLE_PLATFORM`) on Simulator or `x86_64` bundles.
+
+
+## Wave 1–3: simulator scenarios, native tools, resources, and releases
+
+These commands use `internal/simenv`, `internal/nativedx`,
+`internal/diagnostics`, `internal/projectext`, `internal/asc/release.go`, and
+`internal/ecosystem`. Syntax below lists command-specific flags. Do not infer
+that `--mode`, `--dry-run`, or framework values work across command families.
+
+### Simulator power tools
+
+All commands below accept `--dir=DIR` (default `.`) and `--json`.
+All except `screenshots` accept `--udid=UDID`; omission resolves the selected
+endpoint's simulator. All except `container`, `defaults`, and `pbpaste` accept
+`--dry-run`. These require a macOS endpoint; direct-ios is unsupported.
+Relative file paths resolve under `--dir`.
+
+| Command (`blackburn sim …`) | Specific flags |
+| --- | --- |
+| `open` | `--url=URL` |
+| `push` | `--bundle-id=ID`, exactly one of `--payload=JSON` or `--file=PATH` |
+| `privacy` | `--bundle-id=ID --action=grant/revoke/reset --service=SERVICE` |
+| `location` | `--op=set/clear/gpx`, `--lat=N --lon=N`, or `--gpx=PATH` |
+| `ui` | `--appearance=light/dark` and/or `--content-size=SIZE` |
+| `statusbar` | `--time`, `--data-network`, `--wifi-mode`, `--wifi-bars`, `--cellular-mode`, `--cellular-bars`, `--battery-state`, `--battery-level`, `--clear` |
+| `addmedia` | `--path=FILE` or one positional file |
+| `cert` | `--path=FILE` or one positional file (adds a simulator root certificate) |
+| `container` | `--bundle-id=ID --kind=app/data/groups` (default data) |
+| `defaults` | `--bundle-id=ID` (reads defaults) |
+| `pbcopy` | `--text=TEXT` or one positional string |
+| `pbpaste` | No extra flags |
+| `screenshots` | `--bundle-id=ID --devices=LIST`, exactly one of `--screens=JSON_OR_NAMES` or `--spec=FILE`, `--out=DIR` (default screenshots), `--clean-statusbar=true`, `--no-clean-statusbar` |
+
+Slash-separated values in tables denote alternatives, not literal arguments.
+`location` also accepts a positional operation, for example
+`blackburn sim location set --lat=37.33 --lon=-122.03`.
+Privacy services are `all`, `calendar`, `contacts-limited`, `contacts`, `location`,
+`location-always`, `photos-add`, `photos`, `media-library`, `microphone`, `motion`,
+`reminders`, `siri`, `camera`, and `notifications`; runtime support still applies.
+
+```bash
+blackburn sim push --bundle-id=com.example.app --payload='{"Simulator Target Bundle":"com.example.app","aps":{"alert":{"title":"Test","body":"Hello"},"badge":1,"sound":"default","mutable-content":1}}'
+blackburn sim open --url=https://example.com/item/42
+blackburn sim container --bundle-id=com.example.app --kind=groups --json
+blackburn sim screenshots --devices=6.9,13-ipad --bundle-id=com.example.app \
+  --screens='[{"name":"home","deep_link":"myapp://home","appearance":"dark","content_size":"large"}]' --out=./screenshots
+```
+
+Push JSON must contain an `aps` object. Injection tests simulator behavior rather
+than production APNs transport. URL schemes need Info.plist registration;
+Universal Links need associated domains and website association configuration.
+Container lookup does not create an App Group. Screenshot specs use `name`,
+`deep_link`, `appearance`, and `content_size`; comma-separated names are also
+accepted. Device selection accepts concrete devices or classes `6.9`, `6.5`,
+and `13-ipad`. The suite writes screenshot paths and a manifest.
+
+### Native language server, debugger, preview, and diagnostics
+
+All commands in this table accept `--dir=DIR`, `--dry-run`, and `--json`.
+They use the configured endpoint and do not expose `--mode`.
+
+| Command | Specific flags |
+| --- | --- |
+| `blackburn lsp` | `--scheme=SCHEME --write-bsp` |
+| `blackburn debug` | `--bundle-id=ID --udid=UDID --pid=N --launch --proxy` |
+| `blackburn preview` | `--scheme=SCHEME --udid=UDID --once --initial --hot-reload=true --shot-out=PATH --poll=300ms --debounce=400ms` |
+| `blackburn crash list` | `--app=FILTER --ips=PATH --dsym=GUEST_PATH` (list uses app filter) |
+| `blackburn crash symbolicate` | `--ips=PATH` required, `--dsym=GUEST_PATH`, `--app=FILTER` accepted |
+| `blackburn profile` | `--udid=UDID --bundle-id=ID --template=time-profiler/allocations/leaks/hitches --duration=10 --out=PATH` |
+
+`lsp --write-bsp` writes `buildServer.json` and exits; otherwise it proxies
+SourceKit-LSP over SSH stdio with workspace path rewriting. The generated file
+advertises `blackburn-xcode-bsp`, BSP 2.0, and argv `blackburn lsp --dir DIR`;
+this transport is not evidence of complete editor/BSP interoperability.
+Native project detection is required by lsp/debug/preview.
+
+`debug --launch --bundle-id=ID` starts the simulator app waiting for a debugger
+and reports its PID. `--launch` excludes `--pid`. Without launch, provide a
+positive `--pid` or `--proxy`. `--proxy` transports LLDB DAP stdio; the editor's
+DAP attach request supplies the PID. A standalone `--pid` reports the plan/PID
+rather than starting an interactive debugger by itself.
+
+`ide config --framework=native --dir=DIR` adds a `lldb-dap` attach launch named
+**Blackburn: Native iOS Debug (LLDB)**, a PID prompt, a debugger-ready task,
+workspace source mapping, and `buildServer.json`, alongside native build/test
+terminal tasks. The adapter is `blackburn debug --proxy --dir=…`. Existing
+changed configuration gets `.blackburn-backup` preservation. Real breakpoints,
+source mapping, and editor extension compatibility still need live validation.
+
+`preview` watches Swift/ObjC/asset/project sources (including `.swiftpm` Swift Playgrounds Apps). `--once` builds once, `--initial` starts an immediate build, and `--shot-out=PATH` saves a PNG simulator screenshot after each successful build or hot reload. Tier 1 caching reuses SSH ControlMaster connections, skips `xcodegen` when its input fingerprint is unchanged, caches `AppPath`/`BundleID` and simulator boot status, and excludes guest `.xcodeproj` bundles from `rsync --delete` when generating projects.
+
+Tier 2A single-file Swift hot reload is enabled by `--hot-reload` (default `true`; use `--hot-reload=false` for rebuilds). The initial build captures `swift-frontend` invocations with `EMIT_FRONTEND_COMMAND_LINES=YES`, links with `-Xlinker -interposable`, enables `SWIFT_ENABLE_OPAQUE_TYPE_ERASURE=YES`, and injects `libBlackburnHotReload.dylib`. Compatible body-only Swift edits recompile only the changed file into an `eval_N.dylib`, rebind symbols and Objective-C methods in-process, and trigger SwiftUI/UIKit redraw without restarting the app. Structural edits (imports, type declarations, stored properties, signatures) and non-Swift assets automatically fall back to incremental rebuild; hot reload compiler errors surface directly. Live macOS/Simulator injection timing depends on the guest session, and runtime or compile-index unavailability also falls back to rebuild. This is not Xcode's SwiftUI `#Preview` canvas.
+
+Tier 3 live preview uses `blackburn sim stream [--udid=UDID] [--fps=24] [--max-width=420] [--quality=75] [--dry-run] [--json]` on a macOS endpoint. FPS accepts 1–30, width 160–1200, and JPEG quality 30–95. `--dry-run --json` reports the plan; an active stream emits binary frames even with `--json`. The guest reads live `IOSurface` frames and sends `FRAME <byteLen> <outW> <outH> <pixW> <pixH>\n` followed by exactly `<byteLen>` raw JPEG bytes over SSH stdout. Stderr carries diagnostics. Stdin accepts `PING\n` to force a frame, `TOUCH down|move|up <nx> <ny>\n` with normalized coordinates in [0, 1], and `BUTTON home\n` for SimulatorKit HID input. HID availability depends on the installed SimulatorKit; video can remain available when HID is unsupported.
+
+VS Code **Start Live UI Preview** runs this stream alongside `preview --initial --poll=80ms --debounce=100ms --json`, without screenshot capture after builds. Drag the preview for touch input or select **Home**. The canvas acknowledges each frame and retains only the newest pending frame, while build timing and hot-reload metadata remain visible. Successful builds ping the stream. **Rebuild** waits for the watcher to exit, rebuilds with `--once --hot-reload=false` while video stays active, then resumes watching. **Stop** and panel disposal stop both subprocesses and leave the VM running. Clients without binary-stream support retain the PNG `--shot-out` fallback. Live guest rendering and HID still require hardware validation.
+
+Crash listing reads guest DiagnosticReports. Symbolication accepts local IPS
+files or supported remote forms (`remote:…`, `~/Library/…`) and a guest dSYM.
+Profile recording uses guest `xctrace` on an already running app, permits 1–300
+seconds, exports trace table-of-contents data, and copies the trace locally only
+when `--out` is supplied. Relative IPS/output paths resolve under `--dir`.
+
+### Targets, assets, localization, StoreKit, and compliance
+
+All commands below accept `--dir=DIR` and `--json`, with no dry-run flag.
+
+| Command (`blackburn project …`) | Specific flags |
+| --- | --- |
+| `target add` | `--kind=widget/notification-service/share/ui-test/framework --name=NAME [--bundle-id=ID] [--app-group=group.ID]` |
+| `asset color` | `--name=NAME --light=HEX [--dark=HEX]` |
+| `asset image` | `--name=NAME [--1x=FILE] [--2x=FILE] [--3x=FILE] [--preserve-vector]` |
+| `asset list` | No extra flags |
+| `l10n init` | `--source-lang=en` |
+| `l10n set` | `--key=KEY --locale=LOCALE --value=TEXT [--comment=TEXT]` |
+| `l10n list` | No extra flags |
+| `l10n audit` | `--locales=COMMA_SEPARATED_LOCALES` |
+| `storekit init` | `--name=NAME --products=JSON_ARRAY_OR_FILE` |
+| `compliance audit` | No extra flags |
+| `compliance generate-privacy` | No extra flags |
+
+Target generation requires block-style XcodeGen `project.yml`, chooses the first
+application target, and rejects existing target names/directories. It creates
+`Targets/<Name>/` sources, plist and entitlements. Non-UI-test targets are embedded;
+UI tests join the app scheme. Default bundle IDs append the target name to the
+app ID (underscores become hyphens). Explicit IDs are syntax-checked but extension
+prefix pairing is not enforced. `--app-group` updates both app and new target
+entitlements. Writes are atomic individually; failed creation removes the new
+directory, and a failed project.yml commit attempts to restore app entitlements.
+Inspect errors and diffs before retrying. Regenerate with `project generate`.
+Capability edits target the main app; no `--target` capability flag exists.
+Apple identifier registration and provisioning remain separate signing work.
+
+StoreKit products have `ProductID`, `DisplayName`, `Description`, `Type`, and
+`Price` string fields. Supported types are `consumable`, `non-consumable`, and
+`auto-renewable`; IDs must be unique and prices nonnegative decimal strings.
+Output is `Resources/<Name>.storekit` (default `BlackburnProducts`); subscriptions
+get individual groups/monthly periods. This does not create ASC products or
+activate an automated StoreKit test session. Product-file paths use shell cwd.
+
+Compliance is a source-pattern audit with five Required Reason API categories:
+`NSPrivacyAccessedAPICategoryUserDefaults` (CA92.1), `FileTimestamp` (C617.1),
+`DiskSpace` (E174.1), `SystemBootTime` (35F9.1), and `ActiveKeyboards` (54BD.1),
+where the last four use the same `NSPrivacyAccessedAPICategory` prefix.
+Review suggested reasons against actual use; the scanner expects these codes
+and can flag another applicable reason. It aggregates found manifests, so it
+does not prove per-target declarations. It scans selected source extensions and
+skips dependency/build directories, including Pods and node_modules.
+
+The audit checks camera, location-when-in-use, photos, contacts, and HealthKit
+read usage descriptions; warns when `ITSAppUsesNonExemptEncryption` is absent;
+checks actual transparent pixels in 1024×1024 `.appiconset` PNGs; and warns on
+OAuth/authentication references without the Sign in with Apple entitlement.
+These are bounded heuristics rather than App Review approval or full SDK analysis.
+Inspect `OK`, `Findings`, `RequiredAPIs`, and `MissingUsageKeys`: findings currently
+do not produce a failing CLI exit status. CI must explicitly evaluate the report.
+
+`generate-privacy` **replaces** `Resources/PrivacyInfo.xcprivacy` at the detected
+project root (possibly under `ios/`), using scan-derived reasons, tracking false,
+and empty tracking-domain/collected-data arrays. Preserve existing declarations,
+review collection/tracking and SDK behavior, and verify app resource inclusion.
+It does not merge a prior manifest or choose reasons from actual business intent.
+
+### ASC release metadata, screenshots, groups, and review submission
+
+These commands accept `--json`, call ASC HTTPS directly from Linux, and have
+**no `--dry-run` or `--mode`**. Configure `deploy auth` first.
+
+```bash
+blackburn deploy metadata --app-id=APP_ID --version=1.2 [--release-type=MANUAL|AFTER_APPROVAL|SCHEDULED] [--build-id=BUILD_ID] [--locale=en-US] [--whats-new=TEXT] [--description=TEXT] [--keywords=TEXT] [--promo=TEXT] [--support-url=URL] [--marketing-url=URL] [--json]
+blackburn deploy screenshots --localization-id=LOC_ID --display-type=DISPLAY_TYPE (--files=a.png,b.png | --dir=PNG_DIR) [--json]
+blackburn deploy groups --list --app-id=APP_ID [--json]
+blackburn deploy groups --add --group-id=GROUP_ID --build-id=BUILD_ID [--json]
+blackburn deploy submit --app-id=APP_ID --version-id=VERSION_ID [--json]
+```
+
+`metadata` creates a new version on each invocation, optionally attaches a build,
+and creates/updates that version's localization. Text fields require `--locale`;
+empty text fields are omitted rather than clearing remote values. Release type
+defaults to `AFTER_APPROVAL`; there is no schedule-date flag for `SCHEDULED`.
+Screenshots require exactly one input source, validate PNG signatures, reserve
+assets, upload chunks, and commit checksums. Supply the actual ASC display type
+and correct screenshot dimensions; inspect returned asset delivery state.
+Groups requires exactly one of `--list`/`--add`. Submit creates a review submission,
+adds the version, then marks it submitted. Partial API success is not rolled back;
+retain IDs and inspect ASC state before retrying version creation or submission.
+Archive/upload/release does not itself submit an App Store version for review.
+Execute submit only for the concrete version/build the user authorized to submit.
+
+### KMP/Compose, physical devices, and CI
+
+```bash
+blackburn kmp <info|build|run> [--dir=DIR] [--scheme=SCHEME] [--config=Debug|Release] [--framework=auto|kmp] [--udid=UDID] [--dry-run] [--json]
+blackburn device <list|install|run> [--dir=DIR] [--device=DEVICE_ID] [--artifact=PATH] [--bundle-id=ID] [--dry-run] [--json]
+blackburn ci init [--dir=DIR] [--provider=github-actions|gitlab-ci] [--framework=auto|native|flutter|react-native] [--branch=main] [--track=testflight] [--force] [--json]
+```
+
+KMP detection reads root/shared/composeApp Gradle files and settings.gradle.kts
+for the multiplatform plugin and explicit `iosX64`, `iosArm64`, or
+`iosSimulatorArm64` declarations. Alias-only plugins/custom modules may not be
+detected. Builds rsync to guest `~/.blackburn/workspaces/kmp-<hash>` and invoke
+`./gradlew` there; provide an executable wrapper and a working guest JDK/toolchain.
+Simulator architecture comes from endpoint settings or guest probing for `auto`:
+Intel requires `iosX64`, arm64 requires `iosSimulatorArm64`. The task is the module
+prefix plus `linkDebugFrameworkIosX64` (or Release/IosSimulatorArm64 equivalents).
+An `iosApp` workspace/project additionally triggers xcodebuild. `run` requires
+that host app and a simulator UDID, then installs/launches the discovered single
+app. Framework-only builds need no host app. Artifacts stay on the guest.
+KMP exposes no `--target`, `--arch`, or `--mode`; its CLI currently targets Simulator
+only. Unified build/IDE/deploy do not accept `--framework=kmp`.
+
+Device commands use guest `xcrun devicectl` for an available USB/paired Wi-Fi
+physical iPhone/iPad. The device must be visible and trusted at the macOS endpoint;
+USB connection to Linux alone is insufficient. Install requires `--device` and
+an existing signed device `.ipa` or `.app`; it stages the artifact and cleans up
+remote temporary files. Run requires `--device` and `--bundle-id`. No re-signing
+occurs. KMP physical deployment needs a separately built signed device artifact;
+the usual simulator workflow still requires no physical iPhone.
+
+CI outputs `.github/workflows/blackburn-ios.yml` or `.gitlab-ci.yml`; existing
+files are refused without `--force`. There is no dry-run. Framework auto detection
+recognizes Flutter/RN and otherwise defaults to native. **KMP CI generation is
+currently unsupported** (`--framework=kmp` is rejected); manually configure KMP
+builds and device archive/signing steps. Generated jobs require a provisioned
+self-hosted Blackburn runner (GitLab tag `blackburn`), macOS SSH access, signing,
+and dependencies. Secrets are `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_B64`,
+`BLACKBURN_KEYCHAIN_PASSWORD`, and `BLACKBURN_P12_PASSWORD`. The base64 key is
+decoded into a temporary file with cleanup. Jobs run toolchain checks, compliance,
+framework build/tests and deploy release; report findings need an explicit gate.
+Generation does not provision runners, signing identities, or review submissions.
+
+### Blackburn VS Code Extension: Xcode Workspace
+
+[Blackburn iOS (Xcode Workspace)](../extensions/blackburn-vscode/) (`blackburn-ios`) provides project and release controls inside VS Code. Open the project folder, select the Blackburn iOS activity bar icon, and run **Open Xcode Workspace** (`blackburn.openWorkspace`). Workspace Trust and an installed/configured Blackburn CLI are required.
+
+The four sidebar views are **Project & Targets**, **Simulator & Wayland**, **Apple Signing & Release**, and **Toolchain & Diagnostics**.
+
+The nine Xcode Workspace sections are **General & Build Settings**, **Signing & Capabilities**, **Targets & Resources**, **Swift Packages**, **Compliance & Privacy**, **Simulator & Wayland**, **Diagnostics**, **Organizer & App Store Connect**, and **Toolchain & Ecosystem**.
+
+| Command ID | Command title (Blackburn iOS) |
+| --- | --- |
+| `blackburn.openWorkspace` | Open Xcode Workspace |
+| `blackburn.launchWaylandSimulator` | Launch Native Wayland Simulator |
+| `blackburn.openSimulator` | Open Simulator.app |
+| `blackburn.startHeadless` | Start Headless macOS VM |
+| `blackburn.stopVm` | Stop macOS VM |
+| `blackburn.buildAndRun` | Build & Run on Simulator |
+| `blackburn.runTests` | Run XCTest / XCUITest |
+| `blackburn.generateIdeConfig` | Generate VS Code Launch/Tasks & buildServer.json |
+| `blackburn.openSection` | Open Xcode Workspace Section |
+| `blackburn.refresh` | Refresh All Views |
+
+**Launch Native Wayland Simulator** runs `blackburn up --mode=local --wait=simulator`, selects `blackburn view set native`, and opens Simulator.app with `blackburn sim up`. **Open Simulator.app** uses the same workflow. A usable Wayland session and native presentation support are required; a CLI restart requirement must be resolved explicitly. **Start Headless macOS VM** uses `blackburn up --mode=headless --wait=simulator`; **Stop macOS VM** runs `blackburn down`. Closing the workspace panel leaves the VM running.
+
+**Build & Run on Simulator** prepares the selected mode and invokes `blackburn build --target=simulator`. **Run XCTest / XCUITest** invokes `blackburn test`. IDE generation runs `ide config`, plus `lsp --write-bsp` for native projects. Configure `blackburn.binaryPath` (default `blackburn`) and `blackburn.defaultMode` (`local` or `headless`, default `local`).
+
+The extension calls the CLI directly; use `blackburn project info --dir=DIR --json`, `blackburn project compliance audit --dir=DIR --json`, `blackburn signing status --json`, `blackburn crash list --dir=DIR --json`, and `blackburn toolchain status --json` for structured inspection. Inspect compliance findings and review generated manifests. Signing passwords use masked inputs and child-process environment variables. App Review submission requires an explicit checkbox and native VS Code confirmation identifying the version. Build output appears in the console drawer and Blackburn iOS Output channel. The extension webview contains forms and results; simulator presentation uses native Wayland.
+
+### 11-skill routing map
+
+All 11 specialized Blackburn skills are installed under `.agents/skills/` (`macbox-ios-development` contains the master routing table while preserving VM/simulator troubleshooting):
+
+| Skill | When to use | Primary command families (`blackburn …`) |
+| --- | --- | --- |
+| [macbox-ios-development](../.agents/skills/macbox-ios-development/SKILL.md) | VM lifecycle, GPU, simulator and Flutter | `up; sim; view; ide` |
+| [blackburn-react-native-ios](../.agents/skills/blackburn-react-native-ios/SKILL.md) | Expo/bare RN and Metro tunnels | `rn info/prebuild/metro/build/run` |
+| [blackburn-native-ios-xcodefree](../.agents/skills/blackburn-native-ios-xcodefree/SKILL.md) | Native scaffolding and settings | `project; build; test; logs` |
+| [blackburn-toolchain-manager](../.agents/skills/blackburn-toolchain-manager/SKILL.md) | Host/guest Xcode, SDKs and runtimes | `toolchain status/sync/select/repair` |
+| [blackburn-appstore-deploy](../.agents/skills/blackburn-appstore-deploy/SKILL.md) | Signing, IPA export and upload | `signing; deploy auth/archive/validate/upload/release` |
+| [blackburn-ios-ui-testing-and-qa](../.agents/skills/blackburn-ios-ui-testing-and-qa/SKILL.md) | UI scenarios, screenshots and XCTest | `sim ui/privacy/location/screenshots; test` |
+| [blackburn-ios-debugging-and-profiling](../.agents/skills/blackburn-ios-debugging-and-profiling/SKILL.md) | Native debugging, crashes and traces | `debug; crash; profile` |
+| [blackburn-swiftui-and-uikit-architecture](../.agents/skills/blackburn-swiftui-and-uikit-architecture/SKILL.md) | SwiftUI/UIKit structure and edit/build loop | `project; lsp; preview; build; test` |
+| [blackburn-appstore-review-and-compliance](../.agents/skills/blackburn-appstore-review-and-compliance/SKILL.md) | Privacy checks and release preparation | `project compliance/storekit; deploy metadata/screenshots/groups/submit` |
+| [blackburn-ios-extensions-and-capabilities](../.agents/skills/blackburn-ios-extensions-and-capabilities/SKILL.md) | Extensions, App Groups, push and links | `project target/capability; sim push/open/container` |
+| [blackburn-kmp-compose-ios](../.agents/skills/blackburn-kmp-compose-ios/SKILL.md) | KMP/Compose, optional devices and CI limits | `kmp; device; ci init` |
