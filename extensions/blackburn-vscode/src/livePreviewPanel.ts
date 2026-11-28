@@ -79,6 +79,7 @@ button:focus-visible{box-shadow:0 0 0 2px #0a84ff}
 .bezel.landscape .hw-vol-dn{left:174px;top:auto;bottom:-3px;width:36px;height:3px;border-radius:0 0 2px 2px}
 .bezel.landscape .hw-side{right:auto;left:142px;top:-3.5px;width:58px;height:3.5px;border-radius:2px 2px 0 0;background:linear-gradient(180deg,#89857e,#6e6b65);box-shadow:0 -1px 2px rgba(0,0,0,0.5)}
 .screen{position:relative;height:min(calc(100vh - 176px),690px);aspect-ratio:var(--screen-ar,0.459954);max-width:calc(100vw - 60px);max-height:calc((100vw - 60px) / var(--screen-ar,0.459954));border-radius:39px;overflow:hidden;background:#000;display:flex;align-items:center;justify-content:center;box-shadow:inset 0 0 0 1px rgba(255,255,255,0.05)}
+.screen{user-select:none;-webkit-user-select:none;touch-action:none}
 .screen img{display:block;width:100%;height:100%;object-fit:fill;transition:opacity .15s ease}
 #preview-img{user-select:none;-webkit-user-drag:none;touch-action:none;cursor:pointer}
 .screen img.stale{opacity:.48}
@@ -188,6 +189,7 @@ document.querySelectorAll('[data-cmd]').forEach(btn => btn.addEventListener('cli
 }));
 let dragging = false;
 let lastMove = -Infinity;
+let lastPointer;
 function touch(phase, e) {
   const rect = imgEl.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
@@ -197,26 +199,39 @@ function touch(phase, e) {
   showTouchDot(nx, ny, phase !== 'up');
   vscode.postMessage({ type: 'touch', phase, nx, ny });
 }
+for (const type of ['dragstart', 'mousedown', 'selectstart']) {
+  imgEl.addEventListener(type, e => e.preventDefault?.());
+}
 imgEl.addEventListener('pointerdown', e => {
   if (e.button !== 0 || dragging) return;
+  e.preventDefault?.();
   imgEl.setPointerCapture?.(e.pointerId);
   dragging = true;
+  lastPointer = e;
   lastMove = -Infinity;
   touch('down', e);
 });
 imgEl.addEventListener('pointermove', e => {
-  if (!dragging || performance.now() - lastMove < 30) return;
+  if (!dragging || e.pointerId !== lastPointer.pointerId) return;
+  e.preventDefault?.();
+  lastPointer = e;
+  if (performance.now() - lastMove < 30) return;
   lastMove = performance.now();
   touch('move', e);
 });
-function endTouch(e) {
-  if (!dragging) return;
+function endTouch(e = lastPointer) {
+  if (!dragging || e.pointerId !== lastPointer.pointerId) return;
+  e.preventDefault?.();
   dragging = false;
   if (imgEl.hasPointerCapture?.(e.pointerId)) imgEl.releasePointerCapture?.(e.pointerId);
   touch('up', e);
 }
 imgEl.addEventListener('pointerup', endTouch);
 imgEl.addEventListener('pointercancel', endTouch);
+imgEl.addEventListener('lostpointercapture', e => {
+  if (e.pointerId === lastPointer?.pointerId) endTouch();
+});
+window.addEventListener('blur', () => endTouch());
 window.addEventListener('message', event => {
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;

@@ -758,7 +758,7 @@ test('live stream failure or malformed frames leave the watcher running', async 
   }
 });
 
-test('live webview paints and acknowledges without changing metadata, and emits throttled pointer input', async () => {
+test('live webview paints and acknowledges without changing metadata, and emits throttled pointer input', async t => {
   const { renderLivePreviewHtml } = await workspaceHarness();
   const elements = new Map(), messages = [], paints = [];
   const element = id => {
@@ -769,11 +769,12 @@ test('live webview paints and acknowledges without changing metadata, and emits 
       getBoundingClientRect: () => ({ left: 10, top: 20, width: 100, height: 200 }),
       setPointerCapture(id) { this.captured = id; },
       hasPointerCapture(id) { return this.captured === id; },
-      releasePointerCapture() { this.captured = undefined; }
+      releasePointerCapture(id) { this.captured = undefined; this.handlers.lostpointercapture?.({ pointerId: id }); }
     });
     return elements.get(id);
   };
   let receive, now = 0;
+  const windowHandlers = {};
   const html = renderLivePreviewHtml(nonce, '/project');
   assert.match(html, /data-cmd="button-home" aria-label="Home"/);
   assert.match(html, /data-cmd="rotate-left" aria-label="Rotate Left"/);
@@ -791,7 +792,7 @@ test('live webview paints and acknowledges without changing metadata, and emits 
   const context = {
     acquireVsCodeApi: () => ({ postMessage: m => messages.push(m) }),
     document: { getElementById: element, querySelectorAll: () => [] },
-    window: { addEventListener: (_event, fn) => { receive = fn; } },
+    window: { addEventListener: (event, fn) => { windowHandlers[event] = fn; if (event === 'message') receive = fn; } },
     performance: { now: () => now }, requestAnimationFrame: fn => paints.push(fn),
     setTimeout: (fn, delay) => { assert.equal(delay, 0); paints.push(fn); }
   };
@@ -841,6 +842,50 @@ test('live webview paints and acknowledges without changing metadata, and emits 
   assert.deepEqual(messages.filter(m => m.type === 'touch').map(m => [m.phase, m.nx, m.ny]), [
     ['down', 0.5, 0.5], ['move', 0.5, 0.5], ['move', 1, 0], ['up', 0.5, 0.5]
   ]);
+
+  await t.test('prevents native image drag and selection while frames update during a captured drag', () => {
+    const start = messages.length;
+    let prevented = 0;
+    const drag = { ...event, preventDefault() { prevented++; } };
+    img.handlers.pointerdown(drag);
+    for (const type of ['dragstart', 'mousedown', 'selectstart']) img.handlers[type](drag);
+    receive({ data: { type: 'liveFrame', dataUrl: 'data:image/jpeg;base64,eg==' } });
+    assert.equal(img.src, 'data:image/jpeg;base64,eg==');
+    assert.equal(img.captured, 1);
+    img.handlers.pointermove(drag);
+    img.handlers.pointermove(drag); // Throttled moves must still suppress browser defaults.
+    img.handlers.pointermove({ ...drag, pointerId: 2 });
+    img.handlers.pointerup({ ...drag, pointerId: 2 });
+    assert.equal(img.captured, 1);
+    img.handlers.pointerup(drag);
+    assert.equal(prevented, 7);
+    assert.equal(img.captured, undefined);
+    assert.deepEqual(messages.slice(start).filter(m => m.type === 'touch').map(m => m.phase), ['down', 'move', 'up']);
+  });
+
+  await t.test('lost pointer capture and window blur release once at the latest coordinates', () => {
+    for (const reason of ['lostpointercapture', 'blur']) {
+      const start = messages.length;
+      img.handlers.pointerdown(event);
+      img.handlers.pointermove(event);
+      img.handlers.pointermove({ ...event, clientX: 90, clientY: 180 }); // Latest move is throttled.
+      img.handlers.lostpointercapture({ pointerId: 2 });
+      assert.equal(img.captured, 1);
+      if (reason === 'lostpointercapture') {
+        img.captured = undefined;
+        img.handlers.lostpointercapture({ pointerId: 1 }); // Capture events have no usable touch coordinates.
+      } else windowHandlers.blur({});
+      windowHandlers.blur({});
+      img.handlers.lostpointercapture({ pointerId: 1 });
+      img.handlers.pointerup(event);
+      img.handlers.pointermove(event);
+      assert.equal(img.captured, undefined);
+      const touches = messages.slice(start).filter(m => m.type === 'touch');
+      assert.deepEqual(touches.map(m => m.phase), ['down', 'move', 'up']);
+      assert.deepEqual([touches.at(-1).nx, touches.at(-1).ny], [0.8, 0.8]);
+      assert.equal(element('touch-dot').hidden, true);
+    }
+  });
 });
 
 test('stop during live rebuild cancels restart and rejects late live frames', async () => {
