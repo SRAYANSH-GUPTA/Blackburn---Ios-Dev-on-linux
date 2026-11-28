@@ -128,7 +128,7 @@ func (a *App) simPower(s *Session, args []string) error {
 		return fail("CAPABILITY_UNSUPPORTED", "operation requires a macOS endpoint", 3)
 	}
 	if udid == "" && op != "screenshots" {
-		udid, err = a.pipelineUDID(s.Endpoint, "")
+		udid, err = a.pipelineUDIDFor(s.Endpoint, "", dir)
 		if err != nil {
 			if !dry && op != "screenshots" {
 				return err

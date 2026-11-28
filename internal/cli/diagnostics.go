@@ -62,7 +62,7 @@ func (a *App) diagnostics(c config.Config, op string, args []string) error {
 	defer cancel()
 	if op == "profile" {
 		opts.DryRun = dry
-		opts.UDID, err = a.pipelineUDID(ep, opts.UDID)
+		opts.UDID, err = a.pipelineUDIDFor(ep, opts.UDID, dir)
 		if err != nil {
 			if !dry {
 				return err

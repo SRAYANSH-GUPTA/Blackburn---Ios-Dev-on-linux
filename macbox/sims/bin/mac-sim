@@ -21,7 +21,8 @@
 #   mac-sim mac <command>     run a shell command on the Mac ($UDID is this checkout's simulator)
 #   mac-sim logs              build, Metro and tunnel output
 #   mac-sim status            every simulator in the pool: kind, up or off, who uses it
-#   mac-sim down              stop Metro, release the simulator (all but the full one are shut down)
+#   mac-sim down [--offline]  stop Metro, release this checkout's simulators (full stays running)
+#   mac-sim release-all [--offline] release every claim; --offline only clears local state
 #   mac-sim clean             delete this checkout's copy and build on the Mac
 #   mac-sim setup             copy the Mac-side helper and install agent-device on the Mac
 #   mac-sim idle [--dry-run] [name...]
@@ -69,8 +70,17 @@ T3_HOST_ID="${MACBOX_T3_HOST_ID:-$HOST}"
 # Metro for the i-th pool simulator listens on METRO_BASE + 2i (android-sim uses 8081 up).
 METRO_BASE="${MAC_SIM_METRO_BASE:-8101}"
 STATE_DIR="${MAC_SIM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/macbox/mac-sim}"
+if [ -z "${MAC_SIM_STATE_DIR+x}" ] && [ "$HOST" != macbox ]; then
+  STATE_DIR+="-$(printf '%s' "$HOST" | tr -cs 'A-Za-z0-9._-' '-')"
+fi
 CLAIMS="$STATE_DIR/claims"
-mkdir -p "$CLAIMS"
+HOLDERS="$STATE_DIR/holders"
+mkdir -p "$CLAIMS" "$HOLDERS"
+POOL_LOCKED=0 NEW_CLAIM=0 BUSY="" LAST_USED=""
+lock_pool() { [ "$POOL_LOCKED" = 1 ] && return 0; exec 9>"$STATE_DIR/pool.lock"; flock 9 || die "cannot lock pool"; POOL_LOCKED=1; }
+unlock_pool() { [ "$POOL_LOCKED" = 0 ] && return 0; flock -u 9; POOL_LOCKED=0; }
+cleanup() { [ -z "$BUSY" ] || rm -f "$BUSY"; [ -z "$LAST_USED" ] || touch "$LAST_USED"; unlock_pool; }
+trap cleanup EXIT
 HERE="$(dirname "$(readlink -f "$0")")"
 # The helper's folder on the Mac, relative to its home (agent-device is installed beside it).
 REMOTE_DIR="${MAC_SIM_REMOTE_DIR:-.local/lib/mac-sim}"
@@ -118,7 +128,7 @@ label_of() { printf '%s' "${1//-/ }"; }         # slim-1 -> "slim 1"
 # Mac). A name that matches several simulators keeps its cached UDID, else a booted one.
 # Without STATES (the Mac didn't answer) the cache is used as it is.
 resolve_pool() {
-  local n cached matches pick cache="$STATE_DIR/pool.cache" new=""
+  local n cached matches pick tmp cache="$STATE_DIR/pool.cache" new=""
   if [ -n "${MAC_SIM_POOL:-}" ]; then read -r -a POOL <<<"$MAC_SIM_POOL"; return 0; fi
   POOL=() MISSING=()
   for n in "${POOL_NAMES[@]}"; do
@@ -132,20 +142,24 @@ resolve_pool() {
         if (length(name) > length(s) && substr(name, length(name) - length(s) + 1) == s) print u, st
       }' <<<"$STATES")
     pick=""
-    [ -n "$cached" ] && grep -q "^$cached " <<<"$matches" && pick=$cached
+    [ -n "$cached" ] && grep -q "^$cached Booted$" <<<"$matches" && pick=$cached
     [ -n "$pick" ] || pick=$(awk '$2 == "Booted" {print $1; exit}' <<<"$matches")
+    [ -n "$pick" ] || { [ -n "$cached" ] && grep -q "^$cached " <<<"$matches" && pick=$cached; }
     [ -n "$pick" ] || pick=$(awk 'NR == 1 {print $1}' <<<"$matches")
     if [ -n "$pick" ]; then POOL+=("$n:$pick:$(kind_of "$n")"); new+="$n $pick"$'\n'
     else MISSING+=("$n"); fi
   done
-  printf '%s' "$new" > "$cache"
+  if [ -n "$STATES" ]; then
+    tmp="$cache.tmp.$$"
+    printf '%s' "$new" > "$tmp" && mv "$tmp" "$cache" || { rm -f "$tmp"; die "cannot write pool cache"; }
+  fi
 }
 
 spec_of() {  # spec_of <name or udid> -> "name udid kind"
   local e n u k
   for e in "${POOL[@]}"; do
     IFS=: read -r n u k <<<"$e"
-    { [ "$1" = "$n" ] || [ "${1^^}" = "$u" ]; } && { echo "$n $u $k"; return 0; }
+    { [ "$1" = "$n" ] || [ "${1^^}" = "${u^^}" ]; } && { echo "$n $u $k"; return 0; }
   done
   return 1
 }
@@ -168,21 +182,90 @@ missing_note() {
 # Each command that picks a simulator marks it used, for `mac-sim idle`: last-used is touched
 # when the command starts and when it ends, and busy.<pid> exists while it runs (a long build).
 mark_used() {
+  [ -z "$BUSY" ] || rm -f "$BUSY"
   BUSY="$DEV_DIR/busy.$$" LAST_USED="$DEV_DIR/last-used"
   : > "$BUSY"; touch "$LAST_USED"
-  trap 'rm -f "$BUSY"; touch "$LAST_USED"' EXIT
 }
 
-owner_key() { git rev-parse --show-toplevel 2>/dev/null || pwd; }
+owner_key() {
+  local k
+  k=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+  readlink -f "$k" 2>/dev/null || realpath -m "$k" 2>/dev/null || printf '%s' "$k"
+}
 claim_of() { cat "$CLAIMS/$1" 2>/dev/null; }
+active_holders() {
+  local u="$1" f p st
+  [ -n "$u" ] || return 0
+  for f in "$HOLDERS/$u".* "$HOLDERS/${u^^}".* "$HOLDERS/${u,,}".* "${DEV_DIR:-$STATE_DIR/absent}"/holders/*; do
+    [ -f "$f" ] || continue
+    p=${f##*.}
+    case "$p" in ''|*[!0-9]*) rm -f "$f"; continue ;; esac
+    st=$(cat "/proc/$p/stat" 2>/dev/null || true)
+    if kill -0 "$p" 2>/dev/null && [ -n "$st" ] && [[ "$st" != *") Z"* ]]; then
+      echo "$p"
+    else rm -f "$f"; fi
+  done | sort -u
+}
+newest_mtime() {
+  local f t newest=0
+  for f in "$@"; do
+    t=$(stat -c %Y "$f" 2>/dev/null) && [ "$t" -gt "$newest" ] && newest=$t
+  done
+  echo "$newest"
+}
 claim_live() {
-  [ -s "$CLAIMS/$1" ] || return 1
-  [ $(( $(date +%s) - $(stat -c %Y "$CLAIMS/$1") )) -lt $(( IDLE_HOURS * 3600 )) ] && return 0
-  unit_active "macbox-sim-metro-$1"
+  local n="$1" u spec newest_age
+  [ -s "$CLAIMS/$n" ] || return 1
+  spec=$(spec_of "$n") || return 1
+  read -r _ u _ <<<"$spec"
+  newest_age=$(( $(date +%s) - $(newest_mtime "$CLAIMS/$n" "$STATE_DIR/$n/last-used" "$STATE_DIR/$n/last-viewed") ))
+  [ "$newest_age" -lt $(( IDLE_HOURS * 3600 )) ] || unit_active "macbox-sim-metro-$n" ||
+    [ -n "$(DEV_DIR="$STATE_DIR/$n" busy_pids)" ] || [ -n "$(DEV_DIR="$STATE_DIR/$n" active_holders "$u")" ]
+}
+reconcile_boot_id() {
+  local bid old_bid f n tmp
+  bid=$(remote bootid 2>/dev/null | tr -d '[:cntrl:]' || true)
+  [ -n "$bid" ] || return 0
+  old_bid=$(cat "$STATE_DIR/guest-boot-id" 2>/dev/null || true)
+  if [ -n "$old_bid" ] && [ "$old_bid" != "$bid" ]; then
+    log "guest rebooted; clearing stale simulator claims"
+    for f in "$CLAIMS"/*; do
+      [ -f "$f" ] || continue; n=${f##*/}
+      systemctl --user stop "macbox-sim-metro-$n" "macbox-sim-tunnel-$n" >/dev/null 2>&1 || true
+    done
+    rm -f "$CLAIMS"/* "$HOLDERS"/* "$STATE_DIR"/*/idle-shutdown "$STATE_DIR"/*/app
+  fi
+  tmp="$STATE_DIR/guest-boot-id.tmp.$$"
+  printf '%s\n' "$bid" > "$tmp" && mv "$tmp" "$STATE_DIR/guest-boot-id" || { rm -f "$tmp"; die "cannot record guest boot identity"; }
+}
+claim_score() {
+  local n="$1" u="$2" s=0
+  is_booted "$u" && s=$((s+100))
+  if unit_active "macbox-sim-metro-$n" || [ -n "$(DEV_DIR="$STATE_DIR/$n" busy_pids)" ] || [ -n "$(DEV_DIR="$STATE_DIR/$n" active_holders "$u")" ]; then s=$((s+10)); fi
+  echo "$s $(newest_mtime "$CLAIMS/$n" "$STATE_DIR/$n/last-used" "$STATE_DIR/$n/last-viewed")"
+}
+dedupe_claims() {
+  local e n u k other f on ou ok score stamp best bs bt
+  for e in "${POOL[@]}"; do
+    IFS=: read -r n u k <<<"$e"
+    claim_live "$n" || continue
+    other=$(claim_of "$n"); best="$n"; read -r bs bt <<<"$(claim_score "$n" "$u")"
+    for f in "${POOL[@]}"; do
+      IFS=: read -r on ou ok <<<"$f"
+      [ "$on" != "$n" ] && [ "$(claim_of "$on")" = "$other" ] && claim_live "$on" || continue
+      read -r score stamp <<<"$(claim_score "$on" "$ou")"
+      if [ "$score" -gt "$bs" ] || { [ "$score" -eq "$bs" ] && [ "$stamp" -gt "$bt" ]; }; then best="$on"; bs=$score; bt=$stamp; fi
+    done
+    for f in "${POOL[@]}"; do
+      IFS=: read -r on ou ok <<<"$f"
+      [ "$on" != "$best" ] && [ "$(claim_of "$on")" = "$other" ] || continue
+      set_device "$on"; release_device quiet || true
+    done
+  done
 }
 
 states() { sync_remote; remote state 2>/dev/null; }
-load_states() { STATES=$(states); resolve_pool; }
+load_states() { STATES=$(states) || { resolve_pool; return 1; }; resolve_pool; }
 is_booted() { grep -q "^$1 Booted" <<<"$STATES"; }
 
 # Frees claims nobody used for IDLE_HOURS, shutting down their slim simulators.
@@ -192,51 +275,56 @@ reap() {
     IFS=: read -r n u k <<<"$e"
     [ -s "$CLAIMS/$n" ] && ! claim_live "$n" || continue
     log "freeing $n (unused for ${IDLE_HOURS}h; was $(claim_of "$n"))"
-    set_device "$n"; release_device quiet
+    set_device "$n"; release_device quiet || continue
   done
 }
 
 # Picks this checkout's simulator or claims a free one of the wanted kind.
 # claim=0 only looks (status, logs, down) and fails if the checkout has none.
 select_device() {
-  local claim="${1:-1}" want="${2:-}" key e n u k pick=""
-  key=$(owner_key)
-  exec 9>"$STATE_DIR/pool.lock"; flock 9
-  load_states
-  [ -n "$STATES" ] || { flock -u 9; die "the Mac doesn't answer over SSH ($HOST). $DOWN_HINT"; }
-  [ ${#POOL[@]} -gt 0 ] || { flock -u 9; die "no pool simulator on the Mac$(missing_note)"; }
+  local claim="${1:-1}" want="${2:-}" keep_lock="${3:-0}" key e n u k pick="" other
+  key=$(owner_key); NEW_CLAIM=0
+  lock_pool
+  load_states || { unlock_pool; die "the Mac doesn't answer over SSH ($HOST). $DOWN_HINT"; }
+  [ -n "$STATES" ] || { unlock_pool; die "the Mac doesn't answer over SSH ($HOST). $DOWN_HINT"; }
+  if [ "$claim" = 1 ]; then reconcile_boot_id; dedupe_claims; fi
   if [ -n "${MAC_SIM_DEVICE:-}" ]; then
-    set_device "$MAC_SIM_DEVICE"; mark_used
-    [ "$claim" = 1 ] && printf '%s\n' "$key" > "$CLAIMS/$NAME"
-    flock -u 9; return 0
-  fi
-  if [ -n "$want" ] && ! printf '%s\n' "${POOL[@]}" | cut -d: -f3 | grep -qx "$want"; then
-    flock -u 9
-    die "the pool has no $want simulator (kinds: $(printf '%s\n' "${POOL[@]}" | cut -d: -f3 | sort -u | tr '\n' ' '))$(missing_note)"
-  fi
-  [ "$claim" = 1 ] && reap
-  for e in "${POOL[@]}"; do
-    IFS=: read -r n u k <<<"$e"
-    if [ "$(claim_of "$n")" = "$key" ] && claim_live "$n"; then
-      if [ -n "$want" ] && [ "$want" != "$k" ]; then
-        log "this checkout had $n ($k); switching to a $want simulator"
-        set_device "$n"; release_device quiet
-        break
-      fi
-      set_device "$n"; mark_used; touch "$CLAIMS/$n"; flock -u 9; return 0
+    set_device "$MAC_SIM_DEVICE"
+    pick="$NAME"; other=$(claim_of "$NAME")
+    if [ "$claim" = 1 ] && [ -n "$other" ] && [ "$other" != "$key" ] && claim_live "$NAME" && [ "${MAC_SIM_FORCE_CLAIM:-0}" != 1 ]; then
+      unlock_pool; die "$NAME is already in use by $other"
     fi
-  done
-  [ "$claim" = 1 ] || { flock -u 9; die "this checkout ($key) has no simulator; mac-sim up"; }
-  want="${want:-slim}"
-  for e in "${POOL[@]}"; do
-    IFS=: read -r n u k <<<"$e"
-    [ "$k" = "$want" ] && ! claim_live "$n" && { pick="$n"; break; }
-  done
-  [ -n "$pick" ] || { flock -u 9; die "every $want simulator is in use: $(cmd_status | tr '\n' ' ') Wait, or ask the user."; }
-  printf '%s\n' "$key" > "$CLAIMS/$pick"
+  else
+    for e in "${POOL[@]}"; do
+      IFS=: read -r n u k <<<"$e"
+      if [ "$(claim_of "$n")" = "$key" ] && claim_live "$n"; then
+        if [ -z "$want" ] || [ "$want" = "$k" ]; then pick="$n"; break; fi
+      fi
+    done
+  fi
+  if [ "$claim" = 1 ]; then
+    # Renew before reaping so the returning owner keeps an active lease.
+    [ -z "$pick" ] || [ "$(claim_of "$pick")" != "$key" ] || touch "$CLAIMS/$pick"
+    reap
+    if [ -z "$pick" ]; then
+      want="${want:-slim}"
+      for e in "${POOL[@]}"; do
+        IFS=: read -r n u k <<<"$e"
+        [ "$k" = "$want" ] && [ ! -s "$CLAIMS/$n" ] && { pick="$n"; break; }
+      done
+    fi
+    [ -n "$pick" ] || { unlock_pool; die "no free ${want:-slim} simulator$(missing_note)"; }
+    for e in "${POOL[@]}"; do
+      IFS=: read -r n u k <<<"$e"
+      [ "$n" != "$pick" ] && [ "$(claim_of "$n")" = "$key" ] || continue
+      set_device "$n"; release_device quiet || { unlock_pool; die "could not release $n"; }
+    done
+    [ "$(claim_of "$pick")" = "$key" ] || NEW_CLAIM=1
+    printf '%s\n' "$key" > "$CLAIMS/$pick" || { unlock_pool; die "cannot write claim for $pick"; }
+  fi
+  [ -n "$pick" ] || { unlock_pool; die "this checkout ($key) has no simulator; mac-sim up"; }
   set_device "$pick"; mark_used
-  flock -u 9
-  log "using $NAME ($KIND, $UDID) for $key"
+  [ "$keep_lock" = 1 ] || unlock_pool
 }
 
 # ------------------------------------------------------------------ simulator
@@ -249,10 +337,14 @@ cmd_up() {
     else
       log "booting $NAME"
     fi
-    remote boot "$UDID" || return 1
-    STATES=$(states)
   fi
+  if ! remote boot "$UDID"; then
+    [ "$NEW_CLAIM" != 1 ] || rm -f "$CLAIMS/$NAME"
+    unlock_pool; return 1
+  fi
+  STATES=$(states) || true
   rm -f "$DEV_DIR/idle-shutdown"
+  unlock_pool
   echo "up: $NAME ($KIND) $UDID"
   t3_hint
 }
@@ -271,7 +363,7 @@ run_ad() {
   printf '%s\n' "$out"; return $rc
 }
 
-ensure_ready() { select_device 1; is_booted "$UDID" || cmd_up >/dev/null || exit 1; sync_remote; }
+ensure_ready() { select_device 1 "" 1; if is_booted "$UDID"; then unlock_pool; else cmd_up >/dev/null || exit 1; fi; sync_remote; }
 
 # Paths: a file here is copied over; a path that only exists on the Mac is used as is.
 fetch() {  # fetch <remote tmp> <local path>
@@ -315,12 +407,53 @@ stop_metro() {
 }
 
 release_device() {
+  local offline="${2:-}"
   stop_metro
-  ad close >/dev/null 2>&1 || true
-  # The full simulator is also the user's own; it stays up.
-  if [ "$KIND" != full ]; then remote shutdown "$UDID" >/dev/null 2>&1 || true; fi
+  if [ "$offline" != offline ]; then
+    ad close >/dev/null 2>&1 || true
+    if [ "$KIND" != full ] && ! remote shutdown "$UDID" >/dev/null 2>&1; then
+      log "could not shut down $NAME; retaining claim"; return 1
+    fi
+  fi
   rm -f "$CLAIMS/$NAME" "$DEV_DIR/app" "$DEV_DIR/idle-shutdown"
-  [ "${1:-}" = quiet ] || echo "$NAME released$([ "$KIND" != full ] && echo ' and shut down')"
+  active_holders "$UDID" >/dev/null
+  [ "${1:-}" = quiet ] || echo "$NAME released"
+  return 0
+}
+cmd_down() {
+  local all="${1:-}" offline="${2:-}" key e n u k other found=0 rc=0 f
+  key=$(owner_key); lock_pool
+  if [ "$offline" = offline ]; then resolve_pool; else load_states || { unlock_pool; die "the Mac is offline; use --offline to clear local claims"; }; fi
+  for f in "$CLAIMS"/*; do
+    [ -f "$f" ] || continue; n=${f##*/}
+    spec_of "$n" >/dev/null && continue
+    u=$(awk -v n="$n" '$1 == n {print $2; exit}' "$STATE_DIR/pool.cache" 2>/dev/null)
+    if [ -z "$u" ] && [ "$offline" != offline ]; then
+      [ "$all" = all ] || [ "$(claim_of "$n")" = "$key" ] || [ "${MAC_SIM_DEVICE:-}" = "$n" ] || continue
+      log "cannot resolve $n; retaining claim (use --offline to clear it)"; rc=1; continue
+    fi
+    POOL+=("$n:${u:-$n}:$(kind_of "$n")")
+  done
+  for e in "${POOL[@]}"; do
+    IFS=: read -r n u k <<<"$e"
+    other=$(claim_of "$n")
+    if [ "$all" != all ]; then
+      if [ -n "${MAC_SIM_DEVICE:-}" ]; then
+        [ "$MAC_SIM_DEVICE" = "$n" ] || [ "${MAC_SIM_DEVICE^^}" = "${u^^}" ] || continue
+        [ -z "$other" ] || [ "$other" = "$key" ] || [ "${MAC_SIM_FORCE_CLAIM:-0}" = 1 ] || { rc=1; log "$n is already in use by $other"; continue; }
+      else [ "$other" = "$key" ] || continue; fi
+    fi
+    found=1; set_device "$n"; release_device quiet "$offline" || rc=1
+  done
+  if [ "$all" = all ] && [ "$rc" = 0 ]; then
+    for f in "$CLAIMS"/*; do
+      [ -f "$f" ] || continue; n=${f##*/}
+      systemctl --user stop "macbox-sim-metro-$n" "macbox-sim-tunnel-$n" >/dev/null 2>&1 || true
+    done
+    rm -f "$CLAIMS"/* "$HOLDERS"/* "$STATE_DIR"/*/app "$STATE_DIR"/*/idle-shutdown
+  fi
+  [ "$found" != 0 ] || [ "$all" = all ] || echo "no simulator claimed for $key"
+  unlock_pool; return "$rc"
 }
 
 # ------------------------------------------------------------------ Expo Go
@@ -432,7 +565,7 @@ cmd_run() {
     die "MODE=go requires Expo; bare React Native needs MODE=build"
   fi
   (cd "$dir" && node -e 'require.resolve("react-native/package.json")') >/dev/null 2>&1 || die "install the app's dependencies here first (npm install / bun install in $dir)"
-  select_device 1
+  select_device 1 "" 1
   cmd_up >/dev/null || exit 1
   case "$mode" in
     go)
@@ -493,7 +626,9 @@ mac_sim_activity() {
   local p used
   p=$(busy_pids | tr '\n' ' ')
   [ -z "$p" ] || { echo "a mac-sim command is running (pid ${p% })"; return; }
-  used=$(mins_since "$DEV_DIR/last-used" "$CLAIMS/$NAME")
+  p=$(active_holders "$UDID" | tr '\n' ' ')
+  [ -z "$p" ] || { echo "active preview/stream (pid ${p% })"; return; }
+  used=$(mins_since "$DEV_DIR/last-used" "$DEV_DIR/last-viewed" "$CLAIMS/$NAME")
   [ "$used" -ge "$IDLE_MIN" ] || echo "last mac-sim command ${used} min ago"
 }
 
@@ -584,7 +719,7 @@ case "$cmd" in
   up)
     want=""
     case "${1:-}" in --*) want="${1#--}" ;; "") ;; *) die "usage: mac-sim up [--full|--sharp|--small]" ;; esac
-    select_device 1 "$want"; cmd_up ;;
+    select_device 1 "$want" 1; cmd_up ;;
   run)      cmd_run ;;
   snapshot) ensure_ready; run_ad snapshot "$@" ;;
   ad)       ensure_ready; run_ad "$@" ;;
@@ -600,7 +735,8 @@ case "$cmd" in
     for f in build metro tunnel; do [ -s "$DEV_DIR/$f.log" ] && { echo "== $NAME $f"; tail -40 "$DEV_DIR/$f.log"; }; done ;;
   status)   cmd_status ;;
   idle)     cmd_idle "$@" ;;
-  down)     select_device 0; release_device ;;
+  down)     [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --offline ]; } || die "usage: mac-sim down [--offline]"; offline=""; [ "${1:-}" != --offline ] || offline=offline; cmd_down "" "$offline" ;;
+  release-all) [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = --offline ]; } || die "usage: mac-sim release-all [--offline]"; offline=""; [ "${1:-}" != --offline ] || offline=offline; cmd_down all "$offline" ;;
   setup)    sync_remote; remote setup ;;
   clean)
     ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside the app's git checkout"

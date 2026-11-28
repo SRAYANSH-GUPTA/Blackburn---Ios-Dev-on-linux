@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"blackburn/internal/config"
@@ -126,7 +127,7 @@ func (a *App) devx(c config.Config, op string, args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	remote, err := nativedx.RemoteWorkspacePath(dir, "")
 	if err != nil {
@@ -163,7 +164,7 @@ func (a *App) devx(c config.Config, op string, args []string) error {
 		return a.proxyGuest(ctx, nativedx.GuestLSPCommand(ep, remote), dir, remote, false)
 	case "debug":
 		if launch {
-			udid, err = a.pipelineUDID(ep, udid)
+			udid, err = a.pipelineUDIDFor(ep, udid, dir)
 			if err != nil {
 				if !dry {
 					return err
@@ -192,12 +193,21 @@ func (a *App) devx(c config.Config, op string, args []string) error {
 		}
 		return a.pipelineResult(result, nil, asJSON)
 	case "preview":
-		udid, err = a.pipelineUDID(ep, udid)
+		udid, err = a.pipelineUDIDFor(ep, udid, dir)
 		if err != nil {
 			if !dry {
 				return err
 			}
 			udid = "booted"
+		}
+		if !dry {
+			s, e := a.session()
+			if e != nil {
+				return e
+			}
+			s.Endpoint = ep
+			releaseHolder := a.registerSimHolder(&s, udid)
+			defer releaseHolder()
 		}
 		options := xcodefree.BuildOptions{Scheme: scheme, UDID: udid, DryRun: dry}
 		if once || dry {

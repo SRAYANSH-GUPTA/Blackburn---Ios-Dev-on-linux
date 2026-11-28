@@ -149,18 +149,23 @@ export class BlackburnCli {
   constructor(binary: () => string, output: Output, progress: (value: string) => void = () => {}) {
     this.binary = binary; this.output = output; this.progress = progress;
   }
-  async run(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): Promise<string> {
+  async run(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) throw new Error('Operation cancelled');
     const secrets = collectSecrets(env);
     const emit = (s: string) => { const safe = redactSecrets(s, secrets); this.output.append(safe); this.progress(safe); };
     emit('› blackburn ' + redactSecrets(args.join(' ')) + '\n');
     return new Promise((resolve, reject) => {
       const splitter = createLineSplitter(emit);
       const child = execFile(this.binary(), args, { cwd, env: { ...process.env, ...env }, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+        signal?.removeEventListener('abort', abort);
         this.children.delete(child);
         splitter.flush();
         if (error) reject(new Error(redactSecrets(error.message, secrets)));
         else resolve(redactSecrets(stdout, secrets));
       });
+      const abort = () => { child.kill('SIGTERM'); reject(new Error('Operation cancelled')); };
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
       this.children.add(child);
       child.stdout?.on('data', splitter.push); child.stderr?.on('data', splitter.push); child.stdin?.end();
     });

@@ -49,6 +49,15 @@ func pipelineParse(name string, args []string, setup func(*flag.FlagSet)) (*flag
 }
 
 func (a *App) pipelineEndpoint(c config.Config, mode string) (string, config.Profile, config.Endpoint, error) {
+	if mode == "" {
+		s, err := a.session()
+		if err != nil {
+			return "", config.Profile{}, config.Endpoint{}, err
+		}
+		if s.Mode != "" && s.Stage != "STOPPED" && s.Endpoint.SSH != "" && s.Endpoint.Provider != "direct-ios" {
+			return s.Mode, s.Profile, s.Endpoint, nil
+		}
+	}
 	ec, m, err := config.Effective(c, mode, a.Env)
 	if err != nil {
 		return "", config.Profile{}, config.Endpoint{}, fail("INVALID_CONFIG", err.Error(), 2)

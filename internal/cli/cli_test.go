@@ -6,13 +6,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"blackburn/internal/config"
+	"blackburn/internal/hardware"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -496,6 +499,53 @@ func TestMemoryAdmissionBeforeMutation(t *testing.T) {
 		t.Fatal("session mutated")
 	}
 }
+func TestLocalStudioMemoryAdmission16GB(t *testing.T) {
+	setup := func(t *testing.T, avail int64) (*App, string) {
+		a, _, _ := testApp(t)
+		socket := filepath.Join(a.Root, "wayland-0")
+		if err := syscall.Mknod(socket, syscall.S_IFSOCK|0600, 0); err != nil {
+			t.Fatal(err)
+		}
+		a.Env = append(a.Env, "WAYLAND_DISPLAY="+socket)
+		a.ProbeHardware = func() (hardware.Report, error) {
+			return hardware.Report{CPUs: []hardware.CPU{{ID: 0}, {ID: 1}}}, nil
+		}
+		a.AvailableMiB = func() int64 { return avail }
+		c := config.Defaults()
+		s := c.Profiles["studio"]
+		s.Memory = 6144
+		c.Profiles["studio"] = s
+		raw, err := toml.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Atomic(a.ConfigPath, raw); err != nil {
+			t.Fatal(err)
+		}
+		_ = config.Atomic(filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml"), []byte("cpus=4\nmemory_mib=5120\n"))
+		origRun := a.Run
+		a.Run = func(ctx context.Context, args, env []string) (string, error) {
+			if strings.HasSuffix(strings.Join(args, " "), "inspect --format {{.State.Running}} macbox") {
+				return "false", errors.New("no such object")
+			}
+			return origRun(ctx, args, env)
+		}
+		return a, filepath.Join(a.StateDir, "session.json")
+	}
+
+	aFail, sessFail := setup(t, 7000)
+	if exit := aFail.Main([]string{"up", "--mode=local"}); exit != 4 {
+		t.Fatalf("expected memory rejection exit 4 at 7000 MiB, got %d (%s)", exit, aFail.Err)
+	}
+	if _, e := os.Stat(sessFail); !os.IsNotExist(e) {
+		t.Fatal("session mutated on low-memory rejection")
+	}
+
+	aOK, _ := setup(t, 10958)
+	if exit := aOK.Main([]string{"up", "--mode=local"}); exit != 0 {
+		t.Fatalf("expected 6 GiB local VM to admit at 10958 MiB available, got exit %d (%s)", exit, aOK.Err)
+	}
+}
 func TestHybridDownKeepsMacRunning(t *testing.T) {
 	a, _, calls := testApp(t)
 	c := config.Defaults()
@@ -591,10 +641,621 @@ func TestGracefulShutdownFailsOnRealSSHError(t *testing.T) {
 			return "mac running", nil
 		case strings.Contains(joined, "shutdown -h now"):
 			return "ssh: connect to host 127.0.0.1 port 50922: Connection refused", errors.New("exit status 255")
+		case strings.HasSuffix(joined, "reims-ctl stop mac"):
+			return "", errors.New("ACPI unavailable")
 		}
 		return "", nil
 	}
 	if exit := a.Main([]string{"down"}); exit == 0 {
 		t.Fatal("expected non-zero exit when SSH connection is refused")
+	}
+}
+
+func TestOperationLockMetadataAndStatus(t *testing.T) {
+	for _, command := range []string{"up --mode=local --wait=simulator", ""} {
+		t.Run(command, func(t *testing.T) {
+			a, out, _ := testApp(t)
+			if err := a.status("headless", true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(a.StateDir, "operation.lock")); !os.IsNotExist(err) {
+				t.Fatal("idle status created lock", err)
+			}
+			unlock, err := a.lockOp(command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { unlock() }()
+			info := a.readLockInfo()
+			if info == nil || info.PID != os.Getpid() || info.Command != command {
+				t.Fatal(info)
+			}
+			if _, err := time.Parse(time.RFC3339, info.StartedAt); err != nil {
+				t.Fatal(err)
+			}
+			_, err = a.lockOp("down")
+			expected := fmt.Sprintf("another Blackburn operation is in progress (pid %d", os.Getpid())
+			if command != "" {
+				expected += ": " + command
+			}
+			expected += ")"
+			var busy *Failure
+			if !errors.As(err, &busy) || busy.Code != "RESOURCE_BUSY" || busy.Message != expected {
+				t.Fatal(err)
+			}
+			out.Reset()
+			if err := a.status("headless", true); err != nil {
+				t.Fatal(err)
+			}
+			var status struct {
+				ActiveOperation *lockInfo `json:"active_operation"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.ActiveOperation == nil || *status.ActiveOperation != *info {
+				t.Fatal(out.String())
+			}
+			unlock()
+			unlock = func() {}
+			out.Reset()
+			if err := a.status("headless", true); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), "active_operation") {
+				t.Fatal("stale metadata exposed", out.String())
+			}
+			release, err := a.lock()
+			if err != nil {
+				t.Fatal("status interfered with locking", err)
+			}
+			release()
+		})
+	}
+}
+
+func TestUpSSHWaitStopsWithVMOrContext(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprint(canceled), func(t *testing.T) {
+			a, _, _ := testApp(t)
+			a.Timeout = 200 * time.Millisecond
+			a.AvailableMiB = func() int64 { return 20000 }
+			a.ProbeHardware = func() (hardware.Report, error) { return hardware.Report{}, nil }
+			if err := config.Atomic(filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml"), []byte("cpus=4\nmemory_mib=5120\n")); err != nil {
+				t.Fatal(err)
+			}
+			sshCalls := 0
+			started := false
+			retired := false
+			a.Run = func(ctx context.Context, args, env []string) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.HasSuffix(joined, "macbox/macbox up"):
+					started = true
+					if _, ok := ctx.Deadline(); !ok {
+						t.Fatal("startup context lacks deadline")
+					}
+				case args[0] == "ssh":
+					sshCalls++
+					if !started {
+						t.Fatal("SSH before startup")
+					}
+					if canceled {
+						<-ctx.Done()
+						return "", ctx.Err()
+					}
+					return "connection refused", errors.New("ssh failed")
+				case strings.Contains(joined, "inspect"):
+					return "false", nil
+				case len(args) > 1 && args[1] == "rm":
+					retired = true
+				}
+				return "", nil
+			}
+			start := time.Now()
+			if exit := a.Main([]string{"up", "--mode=headless"}); exit != 5 {
+				t.Fatal(exit, a.Err)
+			}
+			if time.Since(start) > time.Second || sshCalls != 1 || !retired {
+				t.Fatal("startup did not fail fast", sshCalls, retired)
+			}
+			s, err := a.session()
+			if err != nil || s.Stage != "STOPPED" || s.Device != "" {
+				t.Fatal(s, err)
+			}
+			message := "macOS VM stopped before SSH became ready"
+			if canceled {
+				message = "startup canceled before guest became ready"
+			}
+			if !strings.Contains(a.Err.(*bytes.Buffer).String(), message) {
+				t.Fatal(a.Err)
+			}
+		})
+	}
+}
+
+func TestDownFallsBackToGracefulACPI(t *testing.T) {
+	for _, sshError := range []string{"kex_exchange_identification", "Connection reset by peer", "connection refused", "connection closed", "operation timed out", "connection timed out", "boot not ready"} {
+		t.Run(sshError, func(t *testing.T) {
+			a, _, calls := testApp(t)
+			c := config.Defaults()
+			if err := a.save(Session{Mode: "headless", Endpoint: c.Endpoints["local"], Stage: "STARTING", Device: "SIM-1"}); err != nil {
+				t.Fatal(err)
+			}
+			stopped := false
+			a.Run = func(_ context.Context, args, env []string) (string, error) {
+				*calls = append(*calls, args)
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "--force") || strings.Contains(joined, "rm -f") || strings.Contains(joined, "macbox/macbox") {
+					t.Fatal("unsafe shutdown", args)
+				}
+				switch {
+				case strings.Contains(joined, "inspect"):
+					return "true", nil
+				case strings.HasSuffix(joined, "reims-ctl list"):
+					if stopped {
+						return "mac stopped", nil
+					}
+					return "mac running", nil
+				case args[0] == "ssh":
+					return sshError, errors.New("exit status 255")
+				case strings.HasSuffix(joined, "reims-ctl stop mac"):
+					stopped = true
+				case len(args) > 1 && (args[1] == "stop" || args[1] == "rm"):
+					if !stopped {
+						t.Fatal("retired container before QEMU stopped")
+					}
+				}
+				return "", nil
+			}
+			if exit := a.Main([]string{"down"}); exit != 0 {
+				t.Fatal(exit, a.Err)
+			}
+			s, err := a.session()
+			if !stopped || err != nil || s.Stage != "STOPPED" || s.Device != "" {
+				t.Fatal(s, err)
+			}
+		})
+	}
+}
+
+func TestDownPreemptsOnlyVerifiedStartup(t *testing.T) {
+	for _, tt := range []struct {
+		command  string
+		verified bool
+		pid      int
+		preempt  bool
+	}{
+		{"up --mode=local", true, 123456, true}, {"sim up", true, 123456, true},
+		{"deploy upload", true, 123456, false}, {"up", false, 123456, false}, {"up", true, os.Getpid(), false},
+	} {
+		t.Run(fmt.Sprintf("%s/%t/%d", tt.command, tt.verified, tt.pid), func(t *testing.T) {
+			a, _, _ := testApp(t)
+			release, err := a.lockOp(tt.command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { release() }()
+			raw, _ := json.Marshal(lockInfo{PID: tt.pid, Command: tt.command})
+			if err := os.WriteFile(filepath.Join(a.StateDir, "operation.lock"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.IsBlackburnPID = func(pid int) bool {
+				if pid != tt.pid {
+					t.Fatal(pid)
+				}
+				return tt.verified
+			}
+			signaled := false
+			a.SignalProcess = func(pid int, sig syscall.Signal) error {
+				if pid != tt.pid || sig != syscall.SIGTERM {
+					t.Fatal(pid, sig)
+				}
+				signaled = true
+				release()
+				release = func() {}
+				return nil
+			}
+			c := config.Defaults()
+			if err := a.save(Session{Mode: "headless", Endpoint: c.Endpoints["local"], Stage: "STARTING", Device: "SIM-1"}); err != nil {
+				t.Fatal(err)
+			}
+			stopped := false
+			a.Run = func(_ context.Context, args, env []string) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "inspect"):
+					return "true", nil
+				case strings.HasSuffix(joined, "reims-ctl list"):
+					if stopped {
+						return "mac stopped", nil
+					}
+					return "mac running", nil
+				case args[0] == "ssh":
+					stopped = true
+				}
+				return "", nil
+			}
+			exit := a.Main([]string{"down"})
+			if signaled != tt.preempt {
+				t.Fatal("unexpected signal", signaled)
+			}
+			if !tt.preempt {
+				if exit != 4 {
+					t.Fatal(exit)
+				}
+				return
+			}
+			if exit != 0 || !stopped {
+				t.Fatal(exit, a.Err)
+			}
+			s, err := a.session()
+			if err != nil || s.Stage != "STOPPED" || s.Device != "" {
+				t.Fatal(s, err)
+			}
+			if !strings.Contains(a.Err.(*bytes.Buffer).String(), "Canceling in-progress "+tt.command) {
+				t.Fatal(a.Err)
+			}
+		})
+	}
+}
+
+func TestProjectDevicesCanonicalIsolation(t *testing.T) {
+	root := t.TempDir()
+	repoA := filepath.Join(root, "a")
+	repoB := filepath.Join(root, "b")
+	for _, dir := range []string{repoA, repoB} {
+		if err := os.MkdirAll(filepath.Join(dir, "src"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: elsewhere"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(repoA, alias); err != nil {
+		t.Fatal(err)
+	}
+	s := Session{Device: "LEGACY-1"}
+	if s.DeviceFor(repoB) != "LEGACY-1" {
+		t.Fatal("legacy fallback")
+	}
+	s.SetDeviceFor(filepath.Join(alias, "src"), "SIM-A")
+	if s.DeviceFor(repoA) != "SIM-A" || s.DeviceFor(repoB) != "" {
+		t.Fatal(s)
+	}
+	s.SetDeviceFor(repoB, "SIM-B")
+	if s.DeviceFor(repoA) != "SIM-A" || s.DeviceFor(repoB) != "SIM-B" {
+		t.Fatal(s)
+	}
+	s.ClearDeviceFor(repoA)
+	if s.Device != "SIM-B" || s.DeviceFor(repoA) != "" {
+		t.Fatal(s)
+	}
+	s.ClearDeviceFor(repoB)
+	if s.Device != "" || len(s.ProjectDevices) != 0 {
+		t.Fatal(s)
+	}
+	s.SetDeviceFor(repoA, "SIM-A")
+	s.ClearAllDevices()
+	if s.Device != "" || s.ProjectDevices != nil {
+		t.Fatal(s)
+	}
+	a, _, _ := testApp(t)
+	c := config.Defaults()
+	s = Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"}
+	s.SetDeviceFor(repoA, "SIM-A")
+	s.SetDeviceFor(repoB, "SIM-B")
+	if err := a.simFor(context.Background(), &s, []string{"down"}, repoA); err != nil {
+		t.Fatal(err)
+	}
+	if s.Stage != "SIM_READY" || s.DeviceFor(repoB) != "SIM-B" || s.DeviceFor(repoA) != "" {
+		t.Fatal(s)
+	}
+}
+func TestDownClearsLocalSimulatorState(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprint(running), func(t *testing.T) {
+			a, _, _ := testApp(t)
+			c := config.Defaults()
+			s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"}
+			s.SetDeviceFor("", "SIM-1")
+			s.SetDeviceFor(t.TempDir(), "SIM-2")
+			if err := a.save(s); err != nil {
+				t.Fatal(err)
+			}
+			state := a.macsimStateDir(&s)
+			for _, name := range []string{"claims/slim-1", "claims/slim-2", "holders/SIM-1.123", "slim-1/app", "slim-2/idle-shutdown"} {
+				path := filepath.Join(state, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			live := running
+			original := a.Run
+			a.Run = func(ctx context.Context, args, env []string) (string, error) {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "reims-ctl list") {
+					if live {
+						return "mac running\n", nil
+					}
+					return "mac stopped\n", nil
+				}
+				if strings.Contains(joined, "shutdown -h now") {
+					live = false
+					return "", nil
+				}
+				if strings.Contains(joined, "mac-sim") {
+					t.Fatal("cleanup invoked external mac-sim", args)
+				}
+				return original(ctx, args, env)
+			}
+			if err := a.down(s, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := a.session()
+			if err != nil || saved.Stage != "STOPPED" || saved.Device != "" || len(saved.ProjectDevices) != 0 {
+				t.Fatal(saved, err)
+			}
+			if a.hasLocalSimClaims(&s) {
+				t.Fatal("claims retained")
+			}
+			for _, pattern := range []string{"holders/*", "*/app", "*/idle-shutdown"} {
+				files, _ := filepath.Glob(filepath.Join(state, pattern))
+				if len(files) > 0 {
+					t.Fatal(files)
+				}
+			}
+		})
+	}
+}
+func TestPausedVMRefusesLifecycleAndReportsState(t *testing.T) {
+	for _, op := range []string{"up", "down", "status"} {
+		t.Run(op, func(t *testing.T) {
+			a, out, calls := testApp(t)
+			c := config.Defaults()
+			s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"}
+			if err := a.save(s); err != nil {
+				t.Fatal(err)
+			}
+			original := a.Run
+			a.Run = func(ctx context.Context, args, env []string) (string, error) {
+				if strings.Contains(strings.Join(args, " "), "reims-ctl list") {
+					*calls = append(*calls, args)
+					return "mac paused\n", nil
+				}
+				return original(ctx, args, env)
+			}
+			args := []string{op}
+			if op == "status" {
+				args = append(args, "--json")
+			}
+			exit := a.Main(args)
+			if op == "status" {
+				var v map[string]any
+				if err := json.Unmarshal(out.Bytes(), &v); err != nil || v["vm_state"] != "paused" || exit != 0 {
+					t.Fatal(v, err, exit)
+				}
+			} else if exit != 4 {
+				t.Fatal(exit, a.Err)
+			}
+			for _, call := range *calls {
+				j := strings.Join(call, " ")
+				if !strings.Contains(j, "inspect") && !strings.Contains(j, "reims-ctl list") {
+					t.Fatal("paused VM mutated", call)
+				}
+			}
+			saved, _ := a.session()
+			if saved.Stage != s.Stage || saved.Device != s.Device {
+				t.Fatal(saved)
+			}
+		})
+	}
+}
+func TestExtractValidUDIDIgnoresTransportNoise(t *testing.T) {
+	for _, tc := range []struct{ out, want string }{
+		{"Warning: Permanently added 'macbox'\nup: slim-1 (slim) 01234567-89AB-CDEF-0123-456789ABCDEF\nT3 Code: call device_open\n", "01234567-89AB-CDEF-0123-456789ABCDEF"},
+		{"Warning: host key changed\nSIM-1\nPseudo-terminal will not be allocated\nmac-sim: notice\n", "SIM-1"},
+		{"Warning: anything\nmac-sim: failure\nT3 Code: hint\nPseudo-terminal warning\n", ""},
+		{"bad device\n\x00SIM-1\n", ""},
+		{"up: slim-1 (slim) invalid!\n", ""},
+	} {
+		if got := extractValidUDID(tc.out); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.out, got, tc.want)
+		}
+	}
+}
+func TestSimulatorUpRollsBackNewLease(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprint(existing), func(t *testing.T) {
+			a, _, calls := testApp(t)
+			c := config.Defaults()
+			s := Session{Mode: "studio", Profile: c.Profiles["studio"], Endpoint: c.Endpoints["local"], Stage: "PREWARMED"}
+			if existing {
+				s.SetDeviceFor("", "SIM-1")
+			}
+			before := s
+			original := a.Run
+			a.Run = func(ctx context.Context, args, env []string) (string, error) {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "open -a Simulator") {
+					*calls = append(*calls, args)
+					return "", errors.New("cannot open Simulator")
+				}
+				if strings.HasSuffix(joined, "mac-sim up") {
+					*calls = append(*calls, args)
+					return "Warning: SSH notice\nup: slim-1 (slim) SIM-1\nT3 Code: hint\n", nil
+				}
+				return original(ctx, args, env)
+			}
+			if err := a.sim(&s, []string{"up"}); err == nil {
+				t.Fatal("expected frontend failure")
+			}
+			down := false
+			for _, call := range *calls {
+				j := strings.Join(call, " ")
+				if strings.HasSuffix(j, "mac-sim down") {
+					down = true
+				}
+				if strings.HasSuffix(j, "mac-sim udid") {
+					t.Fatal("ignored valid up output")
+				}
+			}
+			if down == existing {
+				t.Fatal("incorrect rollback", existing, *calls)
+			}
+			if !existing && (s.Device != before.Device || s.Stage != before.Stage || len(s.ProjectDevices) != 0) {
+				t.Fatal("rollback mutated session", s)
+			}
+		})
+	}
+}
+func TestMacsimStateNamespacesAndHolder(t *testing.T) {
+	a, _, _ := testApp(t)
+	s := Session{Endpoint: config.Endpoint{SSH: "user@remote:22"}}
+	want := filepath.Join(a.env("HOME", ""), ".local/state/macbox/mac-sim-user-remote-22")
+	if got := a.macsimStateDir(&s); got != want {
+		t.Fatal(got, want)
+	}
+	release := a.registerSimHolder(&s, "sim-1")
+	path := filepath.Join(want, "holders", fmt.Sprintf("SIM-1.%d", os.Getpid()))
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	override := t.TempDir()
+	a.Env = append([]string{"MAC_SIM_STATE_DIR=" + override}, a.Env...)
+	if a.macsimStateDir(&s) != override {
+		t.Fatal("explicit override ignored")
+	}
+}
+
+func TestSimUpSaveFailureRollsBack(t *testing.T) {
+	a, _, calls := testApp(t)
+	c := config.Defaults()
+	s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"]}
+	original := a.Run
+	a.Run = func(ctx context.Context, args, env []string) (string, error) {
+		if strings.HasSuffix(strings.Join(args, " "), "mac-sim up") {
+			*calls = append(*calls, args)
+			// An existing directory makes the atomic session rename fail.
+			if err := os.MkdirAll(filepath.Join(a.StateDir, "session.json"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			return "up: slim-1 (slim) SIM-1\n", nil
+		}
+		return original(ctx, args, env)
+	}
+	if err := a.sim(&s, []string{"up"}); err == nil {
+		t.Fatal("save should fail")
+	}
+	last := (*calls)[len(*calls)-1]
+	if !strings.HasSuffix(strings.Join(last, " "), "mac-sim down") {
+		t.Fatal("no rollback", *calls)
+	}
+	if s.Device != "" || len(s.ProjectDevices) != 0 {
+		t.Fatal(s)
+	}
+}
+func TestDownPropagatesSingleDeadline(t *testing.T) {
+	a, _, _ := testApp(t)
+	c := config.Defaults()
+	s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"]}
+	original := a.Run
+	var deadline time.Time
+	stopped := false
+	a.Run = func(ctx context.Context, args, env []string) (string, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "reims-ctl list") || strings.Contains(joined, "shutdown -h now") {
+			got, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("deadline missing", args)
+			}
+			if deadline.IsZero() {
+				deadline = got
+			} else if !deadline.Equal(got) {
+				t.Fatal("deadline restarted", got, deadline)
+			}
+			if strings.Contains(joined, "shutdown -h now") {
+				stopped = true
+				return "", nil
+			}
+			if stopped {
+				return "mac stopped\n", nil
+			}
+			return "mac running\n", nil
+		}
+		return original(ctx, args, env)
+	}
+	if err := a.down(s, time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestPipelineUDIDIsolatedByProject(t *testing.T) {
+	a, _, _ := testApp(t)
+	c := config.Defaults()
+	ep := c.Endpoints["local"]
+	repoA, repoB := t.TempDir(), t.TempDir()
+	for _, dir := range []string{repoA, repoB} {
+		if err := os.Mkdir(filepath.Join(dir, ".git"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: ep, Stage: "SIM_READY"}
+	s.SetDeviceFor(repoA, "SIM-A")
+	if err := a.save(s); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.pipelineUDIDFor(ep, "", repoA); err != nil || got != "SIM-A" {
+		t.Fatal(got, err)
+	}
+	if got, err := a.pipelineUDIDFor(ep, "", repoB); err == nil || got != "" {
+		t.Fatal("other project lease reused", got, err)
+	}
+	if got, err := a.pipelineUDIDFor(ep, "EXPLICIT-1", repoB); err != nil || got != "EXPLICIT-1" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestExecuteCancellationSignalsChildren(t *testing.T) {
+	dir := t.TempDir()
+	ready, stopped := filepath.Join(dir, "ready"), filepath.Join(dir, "stopped")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	// The child handles TERM itself: killing just its parent would leave it running.
+	go func() {
+		_, err := Execute(ctx, []string{"bash", "-c", `bash -c 'trap '\''echo stopped > "$2"; exit 0'\'' TERM; echo ready > "$1"; while :; do sleep 0.1; done' child "$1" "$2" & wait`, "parent", ready, stopped}, os.Environ())
+		done <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatal("child not ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancellation succeeded unexpectedly")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("process tree did not stop")
+	}
+	if _, err := os.Stat(stopped); err != nil {
+		t.Fatal("child did not receive SIGTERM", err)
 	}
 }

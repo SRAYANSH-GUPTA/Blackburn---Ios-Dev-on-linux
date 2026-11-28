@@ -60,8 +60,8 @@ renderer and I/O threads. It does not dedicate one host core to each vCPU.
 Classification tolerates firmware-reserved memory: tier thresholds are 14, 20,
 28 and 60 GiB. The target is capped by total RAM minus max(4 GiB, 25% of total)
 minus 2 GiB runtime overhead, rounded down to 256 MiB. Below a 4 GiB guest budget,
-onboarding fails. Cold launch separately requires `MemAvailable >= guest + 5 GiB`
-(2 GiB runtime + 3 GiB host reserve). Installed capacity is not a guarantee that a
+onboarding fails. Cold launch separately requires `MemAvailable >= guest + 2 GiB`
+(1 GiB runtime + 1 GiB host reserve). Installed capacity is not a guarantee that a
 busy host can admit the VM.
 
 `shader_cache_max_size = "2G"` writes `MESA_SHADER_CACHE_MAX_SIZE=2G` to the VM's

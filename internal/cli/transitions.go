@@ -40,11 +40,11 @@ func PlanTransition(from, to config.Profile) (TransitionPlan, error) {
 // restartView never uses the legacy provider down command (which can force-stop).
 // Device data and installed apps persist; process memory and debugger ports do not.
 func (a *App) restartView(old Session, target config.Profile) error {
-	for _, event := range ide.RestartEvents("viewer transition requires guest restart", old.Device) {
+	for _, event := range ide.RestartEvents("viewer transition requires guest restart", old.DeviceFor("")) {
 		_ = json.NewEncoder(a.Err).Encode(event)
 	}
-	if old.Device != "" {
-		if _, e := a.ssh(old.Endpoint, "xcrun simctl shutdown "+quote(old.Device)); e != nil {
+	if old.DeviceFor("") != "" {
+		if _, e := a.ssh(old.Endpoint, "xcrun simctl shutdown "+quote(old.DeviceFor(""))); e != nil {
 			return e
 		}
 	}
@@ -63,16 +63,17 @@ func (a *App) bootView(old Session, target config.Profile) error {
 		return e
 	}
 	s.Device = old.Device
+	s.ProjectDevices = old.ProjectDevices
 	// Persist the lease before booting so a readiness failure does not lose ownership.
 	if e = a.save(s); e != nil {
 		return e
 	}
-	if s.Device != "" {
-		if _, e = a.ssh(s.Endpoint, "xcrun simctl boot "+quote(s.Device)+" && xcrun simctl bootstatus "+quote(s.Device)+" -b"); e != nil {
+	if s.DeviceFor("") != "" {
+		if _, e = a.ssh(s.Endpoint, "xcrun simctl boot "+quote(s.DeviceFor(""))+" && xcrun simctl bootstatus "+quote(s.DeviceFor(""))+" -b"); e != nil {
 			return e
 		}
 		if target.Presentation != "none" {
-			if _, e = a.ssh(s.Endpoint, "open -a Simulator --args -CurrentDeviceUDID "+quote(s.Device)); e != nil {
+			if _, e = a.ssh(s.Endpoint, "open -a Simulator --args -CurrentDeviceUDID "+quote(s.DeviceFor(""))); e != nil {
 				return e
 			}
 		}

@@ -67,13 +67,16 @@ func (a *App) ensurePipelineSimulator(c config.Config, mode, dir string) (Sessio
 	if err != nil {
 		return s, err
 	}
-	if err = a.sim(&s, []string{"up"}); err != nil {
+	if err = a.simFor(context.Background(), &s, []string{"up"}, dir); err != nil {
 		return s, err
 	}
-	_, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.Device)+" -b")
+	_, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.DeviceFor(dir))+" -b")
 	return s, err
 }
 func (a *App) pipelineUDID(ep config.Endpoint, explicit string) (string, error) {
+	return a.pipelineUDIDFor(ep, explicit, "")
+}
+func (a *App) pipelineUDIDFor(ep config.Endpoint, explicit, dir string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
 	}
@@ -81,8 +84,8 @@ func (a *App) pipelineUDID(ep config.Endpoint, explicit string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if s.Device != "" && s.Stage != "STOPPED" && s.Endpoint.SSH == ep.SSH {
-		return s.Device, nil
+	if s.DeviceFor(dir) != "" && s.Stage != "STOPPED" && s.Endpoint.SSH == ep.SSH {
+		return s.DeviceFor(dir), nil
 	}
 	return "", fail("SIMULATOR_REQUIRED", "no leased simulator; use --udid or run blackburn sim up", 3)
 }
@@ -210,7 +213,7 @@ func (a *App) reactNative(c config.Config, args []string) error {
 			if e != nil {
 				return e
 			}
-			o.UDID = s.Device
+			o.UDID = s.DeviceFor(info.Dir)
 			if variant != "release" && !noMetro {
 				_, e = a.metroManager().Start(ctx, info, ep.SSH, o.MetroPort, variant == "expo-go", false)
 				if e != nil {

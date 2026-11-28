@@ -10,6 +10,7 @@ abstract class WorkspaceTree implements vscode.TreeDataProvider<vscode.TreeItem>
   private changed = new vscode.EventEmitter<vscode.TreeItem | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
   private rows: Row[] = [];
+  private generation = 0;
   private loading?: Promise<vscode.TreeItem[]>;
   protected cli: BlackburnCli;
   protected dir: () => string;
@@ -21,17 +22,25 @@ abstract class WorkspaceTree implements vscode.TreeDataProvider<vscode.TreeItem>
       : { label: 'Live UI Preview (Canvas)', detail: 'Auto-rebuild on save', icon: 'open-preview', command: 'blackburn.startLivePreview' };
   }
   protected abstract load(): Promise<Row[]>;
-  refresh(): void { this.rows = []; this.changed.fire(undefined); }
+  refresh(): void { this.generation++; this.rows = []; this.loading = undefined; this.changed.fire(undefined); }
   getTreeItem(item: vscode.TreeItem): vscode.TreeItem { return item; }
   getChildren(): Promise<vscode.TreeItem[]> {
-    if (!this.loading) this.loading = this.children().finally(() => { this.loading = undefined; });
+    if (!this.loading) {
+      const gen = this.generation;
+      const currentLoadingPromise = this.children(gen).finally(() => {
+        if (this.loading === currentLoadingPromise) this.loading = undefined;
+      });
+      this.loading = currentLoadingPromise;
+    }
     return this.loading;
   }
-  private async children(): Promise<vscode.TreeItem[]> {
+  private async children(gen: number): Promise<vscode.TreeItem[]> {
     if (!this.dir() || !vscode.workspace.isTrusted) return [new vscode.TreeItem('Open and trust your iOS project folder')];
     if (!this.rows.length) {
-      try { this.rows = await this.load(); }
-      catch (error) { this.rows = [{ label: 'Status unavailable', detail: String(error), icon: 'warning', section: 'diagnostics' }]; }
+      let loaded: Row[];
+      try { loaded = await this.load(); }
+      catch (error) { loaded = [{ label: 'Status unavailable', detail: String(error), icon: 'warning', section: 'diagnostics' }]; }
+      if (gen === this.generation) this.rows = loaded;
     }
     return this.rows.map(row => {
       const item = new vscode.TreeItem(row.label); item.description = row.detail;

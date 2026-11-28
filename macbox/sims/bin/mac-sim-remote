@@ -53,6 +53,8 @@ case "$cmd" in
   setup)
     need_ad
     echo "agent-device $("$AD" --version 2>/dev/null | tail -1) in $LIB" ;;
+  bootid)
+    sysctl -n kern.boottime 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' ;;
   state)
     xcrun simctl list devices -j | /usr/bin/python3 -c '
 import json, sys
@@ -68,7 +70,8 @@ for devs in json.load(sys.stdin)["devices"].values():
     booted "$u" || xcrun simctl boot "$u" 2>&1 | grep -v "current state: Booted" >&2
     xcrun simctl bootstatus "$u" -b >/dev/null 2>&1 || die "simulator $u did not finish booting" ;;
   shutdown)
-    xcrun simctl shutdown "$1" 2>/dev/null || true ;;
+    xcrun simctl shutdown "$1" 2>/dev/null || true
+    ! booted "$1" || die "simulator $1 is still booted" ;;
   ad)
     u="$1" s="$2"; shift 2
     need_ad

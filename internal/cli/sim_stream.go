@@ -21,9 +21,11 @@ import (
 
 func (a *App) simStream(s *Session, args []string) error {
 	var udid string
+	dir := ""
 	fps, width, quality := 24, 420, 75
 	dry, asJSON := false, false
 	f, err := pipelineParse("sim stream", args, func(f *flag.FlagSet) {
+		f.StringVar(&dir, "dir", "", "project")
 		f.StringVar(&udid, "udid", "", "simulator")
 		f.IntVar(&fps, "fps", fps, "frames per second (1..30)")
 		f.IntVar(&width, "max-width", width, "maximum width (160..1200)")
@@ -41,7 +43,7 @@ func (a *App) simStream(s *Session, args []string) error {
 	if ep.Provider == "direct-ios" {
 		return fail("CAPABILITY_UNSUPPORTED", "stream requires a macOS endpoint", 3)
 	}
-	udid, err = a.pipelineUDID(ep, udid)
+	udid, err = a.pipelineUDIDFor(ep, udid, dir)
 	if err != nil {
 		if !dry {
 			return err
@@ -54,6 +56,8 @@ func (a *App) simStream(s *Session, args []string) error {
 	if dry {
 		return a.pipelineResult(map[string]any{"schema_version": 1, "dry_run": true, "udid": udid, "fps": fps, "max_width": width, "quality": quality, "command": command}, nil, asJSON)
 	}
+	releaseHolder := a.registerSimHolder(s, udid)
+	defer releaseHolder()
 	// A private directory prevents socket collisions and cross-user ControlMaster reuse.
 	temp, err := os.MkdirTemp("", "blackburn-stream-")
 	if err != nil {

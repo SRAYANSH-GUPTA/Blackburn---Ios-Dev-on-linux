@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import type { BlackburnCli, StreamHandle, BinaryStreamHandle } from './blackburnCli';
 import { parseJsonOutput, redactSecrets } from './blackburnCli';
@@ -307,6 +308,11 @@ export class LivePreviewPanel implements vscode.Disposable {
   private activeMode: string;
   private onStateChange: () => void;
   private shotPath: string;
+  private startupAbort?: AbortController;
+  private startupDone: Promise<void> = Promise.resolve();
+  private activeUdid?: string;
+  private waitForLifecycle?: () => Promise<void>;
+  private watcherHasShotOut = false;
   private stream?: StreamHandle;
   private liveStream?: BinaryStreamHandle;
   private frameParser = new FrameParser();
@@ -323,13 +329,14 @@ export class LivePreviewPanel implements vscode.Disposable {
     statusText: 'Idle'
   };
 
-  private constructor(panel: vscode.WebviewPanel, cli: BlackburnCli, dir: string, mode: string, onStateChange: () => void) {
+  private constructor(panel: vscode.WebviewPanel, cli: BlackburnCli, dir: string, mode: string, onStateChange: () => void, waitForLifecycle?: () => Promise<void>) {
     this.panel = panel;
     this.cli = cli;
     this.dir = dir;
     this.mode = mode;
     this.activeMode = mode;
     this.onStateChange = onStateChange;
+    this.waitForLifecycle = waitForLifecycle;
     this.shotPath = path.join(os.tmpdir(), 'blackburn-preview-' + randomBytes(8).toString('hex') + '.png');
     panel.webview.html = renderLivePreviewHtml(randomBytes(24).toString('hex'), dir);
     this.subscriptions.push(panel.webview.onDidReceiveMessage((msg: unknown) => { void this.receive(msg); }));
@@ -341,13 +348,14 @@ export class LivePreviewPanel implements vscode.Disposable {
     return Boolean(this.current?.running);
   }
 
-  static open(cli: BlackburnCli, dir: string, mode = 'local', onStateChange: () => void = () => {}): void {
+  static open(cli: BlackburnCli, dir: string, mode = 'local', onStateChange: () => void = () => {}, waitForLifecycle?: () => Promise<void>): void {
     const resolvedMode = mode === 'headless' ? 'headless' : 'local';
     if (this.current && (this.current.dir !== dir || this.current.mode !== resolvedMode)) {
       this.current.dispose();
     }
     if (this.current) {
       this.current.onStateChange = onStateChange;
+      this.current.waitForLifecycle = waitForLifecycle;
       this.current.panel.reveal(vscode.ViewColumn.Beside, true);
       if (!this.current.running) void this.current.startLoop();
       return;
@@ -358,11 +366,11 @@ export class LivePreviewPanel implements vscode.Disposable {
       { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
       { enableScripts: true, localResourceRoots: [], retainContextWhenHidden: true }
     );
-    this.current = new LivePreviewPanel(panel, cli, dir, resolvedMode, onStateChange);
+    this.current = new LivePreviewPanel(panel, cli, dir, resolvedMode, onStateChange, waitForLifecycle);
   }
 
-  static stop(): void {
-    this.current?.stopLoop();
+  static stop(): Promise<void> {
+    return this.current ? this.current.stopLoop() : Promise.resolve();
   }
 
   static close(): void {
@@ -410,52 +418,88 @@ export class LivePreviewPanel implements vscode.Disposable {
 
   private extractDeviceName(status: Record<string, unknown>): string | undefined {
     const sims = Array.isArray(status.booted_simulators) ? status.booted_simulators : [];
-    const targetUdid = typeof status.leased_simulator === 'string' && status.leased_simulator.trim()
-      ? status.leased_simulator.trim()
-      : (typeof status.active_simulator === 'string' ? status.active_simulator.trim() : '');
-    let match = sims.find(s => s && typeof s === 'object' && (s as Record<string, unknown>).udid === targetUdid) as Record<string, unknown> | undefined;
-    if (!match && sims.length > 0 && sims[0] && typeof sims[0] === 'object') {
-      match = sims[0] as Record<string, unknown>;
-    }
+    const targetUdid = typeof status.active_simulator === 'string' && status.active_simulator.trim()
+      ? status.active_simulator.trim()
+      : (typeof status.leased_simulator === 'string' ? status.leased_simulator.trim() : '');
+    const match = targetUdid ? sims.find(s => s && typeof s === 'object' && (s as Record<string, unknown>).udid === targetUdid) as Record<string, unknown> | undefined : undefined;
     const raw = match && typeof match.name === 'string' ? match.name.trim() : '';
     if (!raw) return undefined;
     return raw.replace(/\s*\(macbox[^)]*\)\s*$/i, '').trim() || raw;
   }
 
-  private async ensureSimulatorReady(token?: number): Promise<string> {
-    let status: Record<string, unknown> = {};
-    try {
-      const parsed = parseJsonOutput(await this.cli.run(['status', '--json'], this.dir));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        status = parsed as Record<string, unknown>;
-      }
-    } catch {
-      status = {};
+  private async ensureSimulatorReady(token?: number, signal?: AbortSignal): Promise<{ mode: string; udid?: string }> {
+    const check = () => {
+      if (signal?.aborted || this.disposed || (token !== undefined && this.loopToken !== token)) throw new Error('Operation cancelled');
+    };
+    check();
+    if (this.waitForLifecycle) {
+      let abort: (() => void) | undefined;
+      try {
+        await Promise.race([
+          this.waitForLifecycle(),
+          new Promise<never>((_, reject) => {
+            abort = () => reject(new Error('Operation cancelled'));
+            signal?.addEventListener('abort', abort, { once: true });
+            if (signal?.aborted) abort();
+          })
+        ]);
+      } finally { if (abort) signal?.removeEventListener('abort', abort); }
+      check();
     }
-    if (this.disposed || (token !== undefined && this.loopToken !== token)) return this.activeMode;
-
+    const readStatus = async (): Promise<Record<string, unknown>> => {
+      try {
+        const parsed = parseJsonOutput(await this.cli.run(['status', '--json'], this.dir, {}, signal));
+        check();
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+      } catch { check(); return {}; }
+    };
+    let status = await readStatus();
+    const starting = () => {
+      const op = status.active_operation;
+      return op && typeof op === 'object' && 'command' in op && typeof op.command === 'string' && (op.command.startsWith('up') || op.command.startsWith('sim up'));
+    };
+    for (let i = 0; starting(); i++) {
+      if (i >= 120) throw new Error('Timed out waiting for Blackburn startup.');
+      this.postStatus('building', 'Waiting for Blackburn startup…');
+      await delay(500, undefined, { signal });
+      check();
+      status = await readStatus();
+    }
+    check();
+    if (status.vm_state === 'paused') throw new Error('macOS VM is paused; resume it first.');
+    let udid: string | undefined;
+    if (status.vm_state === 'running' || status.vm_state === 'reachable') {
+      this.activeMode = typeof status.running_mode === 'string' && status.running_mode ? status.running_mode : this.mode;
+      const leased = typeof status.leased_simulator === 'string' ? status.leased_simulator.trim() : '';
+      const active = typeof status.active_simulator === 'string' ? status.active_simulator.trim() : '';
+      const bootedList = Array.isArray(status.booted_simulators) ? status.booted_simulators : undefined;
+      const isObservedBooted = (active !== '' && active === leased) || (bootedList !== undefined && bootedList.some(s => s && typeof s === 'object' && (s as Record<string, unknown>).udid === leased));
+      if (leased !== '' && status.stage === 'SIM_READY' && isObservedBooted) udid = leased;
+      else {
+        this.postStatus('building', 'Booting simulator in ' + this.activeMode + ' mode…');
+        const simOut = await this.cli.run(['sim', 'up'], this.dir, {}, signal);
+        check();
+        const lines = simOut.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        udid = lines.find(line => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(line))
+          || lines.filter(line => /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(line)).at(-1);
+        status = await readStatus();
+      }
+    } else {
+      this.activeMode = this.mode;
+      this.postStatus('building', 'Booting iOS Simulator (' + this.mode + ')…');
+      await this.cli.run(['up', '--mode=' + this.mode, '--wait=simulator'], this.dir, {}, signal);
+      check();
+      status = await readStatus();
+    }
+    check();
+    udid = udid || (typeof status.active_simulator === 'string' && status.active_simulator.trim()) || (typeof status.leased_simulator === 'string' && status.leased_simulator.trim()) || undefined;
     const deviceName = this.extractDeviceName(status);
     if (deviceName) {
       this.lastState.deviceName = deviceName;
       this.post({ type: 'device', name: deviceName });
     }
-
-    if (status.vm_state === 'running') {
-      const activeMode = typeof status.running_mode === 'string' && status.running_mode ? status.running_mode : this.mode;
-      this.activeMode = activeMode;
-      const leased = typeof status.leased_simulator === 'string' ? status.leased_simulator.trim() : '';
-      if (leased !== '' && status.stage === 'SIM_READY') {
-        return activeMode;
-      }
-      this.postStatus('building', 'Booting simulator in ' + activeMode + ' mode…');
-      await this.cli.run(['sim', 'up'], this.dir);
-      return activeMode;
-    }
-
-    this.activeMode = this.mode;
-    this.postStatus('building', 'Booting iOS Simulator (' + this.mode + ')…');
-    await this.cli.run(['up', '--mode=' + this.mode, '--wait=simulator'], this.dir);
-    return this.mode;
+    this.activeUdid = udid;
+    return { mode: this.activeMode, udid: this.activeUdid };
   }
 
   private postMeta(metaText: string | undefined, changed: string[]): void {
@@ -512,13 +556,18 @@ export class LivePreviewPanel implements vscode.Disposable {
     this.onStateChange();
     this.postRunning(true);
     this.postStatus('building', 'Checking macOS VM & Simulator…');
-    let activeMode = this.mode;
-    try {
+    const startupAbort = new AbortController();
+    this.startupAbort = startupAbort;
+    this.startupDone = (async () => {
       await this.streamDone;
-      if (this.disposed || this.loopToken !== token) return;
-      activeMode = await this.ensureSimulatorReady(token);
+      await this.ensureSimulatorReady(token, startupAbort.signal);
+    })().finally(() => {
+      if (this.startupAbort === startupAbort) this.startupAbort = undefined;
+    });
+    try {
+      await this.startupDone;
     } catch (err) {
-      if (this.disposed || this.loopToken !== token) return;
+      if (startupAbort.signal.aborted || this.disposed || this.loopToken !== token) { this.running = false; return; }
       this.stopLiveStream();
       this.running = false;
       this.onStateChange();
@@ -526,29 +575,32 @@ export class LivePreviewPanel implements vscode.Disposable {
       this.postError(err instanceof Error ? err.message : String(err));
       return;
     }
-    if (this.disposed || this.loopToken !== token) return;
-    this.activeMode = activeMode;
+    if (startupAbort.signal.aborted || this.disposed || this.loopToken !== token) { this.running = false; return; }
+    const activeMode = this.activeMode;
     this.postStatus('watching', 'Starting Live Preview (' + activeMode + ')…');
     const useLiveStream = typeof (this.cli as { spawnBinary?: unknown }).spawnBinary === 'function';
     if (useLiveStream && !this.liveStream) {
       this.frameParser = new FrameParser();
       const liveToken = ++this.liveToken;
       this.liveStream = this.cli.spawnBinary(
-        ['sim', 'stream', '--fps=24', '--max-width=420', '--quality=75'], this.dir,
+        ['sim', 'stream', '--fps=24', '--max-width=420', '--quality=75', ...(this.activeUdid ? ['--udid=' + this.activeUdid] : [])], this.dir,
         chunk => { if (!this.disposed && this.liveToken === liveToken) this.handleLiveChunk(chunk); },
-        () => {
+        (code, _signal, err) => {
           if (this.liveToken !== liveToken) return;
           this.liveToken++;
           this.liveStream = undefined;
           this.liveFrameInFlight = false;
           this.pendingLiveFrame = undefined;
+          this.frameParser = new FrameParser();
+          if (err || (code !== null && code !== 0)) this.postError(err ? err.message : 'Live simulator stream exited with code ' + code);
         }
       );
     }
     let streamExited!: () => void;
     this.streamDone = new Promise(resolve => { streamExited = resolve; });
+    this.watcherHasShotOut = !useLiveStream;
     this.stream = this.cli.spawnStream(
-      ['preview', '--dir=' + this.dir, '--json', '--initial', ...(useLiveStream ? ['--poll=80ms', '--debounce=100ms'] : ['--shot-out=' + this.shotPath, '--poll=150ms', '--debounce=150ms'])],
+      ['preview', '--dir=' + this.dir, ...(this.activeUdid ? ['--udid=' + this.activeUdid] : []), '--json', '--initial', ...(useLiveStream ? ['--poll=80ms', '--debounce=100ms'] : ['--shot-out=' + this.shotPath, '--poll=150ms', '--debounce=150ms'])],
       this.dir,
       line => { void this.handleEventLine(token, line); },
       (code, _signal, err) => {
@@ -606,7 +658,10 @@ export class LivePreviewPanel implements vscode.Disposable {
         this.postStatus('watching', text);
         this.postMeta(metaText, changed);
         this.liveStream.write('PING\n');
-      } else await this.publishScreenshot(text, changed, metaText, token);
+      } else {
+        if (!this.watcherHasShotOut) await this.cli.run(['sim', 'shot', this.shotPath], this.dir).catch(() => {});
+        await this.publishScreenshot(text, changed, metaText, token);
+      }
       return;
     }
     if (kind === 'error') {
@@ -615,8 +670,11 @@ export class LivePreviewPanel implements vscode.Disposable {
   }
 
   private stopLoop(): Promise<void> {
+    this.startupAbort?.abort();
+    this.startupAbort = undefined;
     this.stopLiveStream();
-    return this.pauseWatcher();
+    const stoppedWatcher = this.pauseWatcher();
+    return Promise.allSettled([this.startupDone, stoppedWatcher]).then(() => {});
   }
 
   private pauseWatcher(): Promise<void> {
@@ -705,10 +763,10 @@ export class LivePreviewPanel implements vscode.Disposable {
           // SIGINT is asynchronous; wait for watcher exit before touching DerivedData.
           await stopped;
           if (this.disposed || this.loopToken !== token) return;
-          const activeMode = await this.ensureSimulatorReady(token);
+          const { mode: activeMode } = await this.ensureSimulatorReady(token);
           if (this.disposed || this.loopToken !== token) return;
           this.postStatus('building', 'Rebuilding app…');
-          await this.cli.run(['preview', '--dir=' + this.dir, '--once', '--hot-reload=false', '--json', ...(this.liveStream ? [] : ['--shot-out=' + this.shotPath])], this.dir);
+          await this.cli.run(['preview', '--dir=' + this.dir, ...(this.activeUdid ? ['--udid=' + this.activeUdid] : []), '--once', '--hot-reload=false', '--json', ...(this.liveStream ? [] : ['--shot-out=' + this.shotPath])], this.dir);
           if (this.disposed || this.loopToken !== token) return;
           if (this.liveStream) {
             this.postStatus('watching', 'Live (' + activeMode + ') · ' + new Date().toLocaleTimeString());
@@ -721,7 +779,7 @@ export class LivePreviewPanel implements vscode.Disposable {
       case 'snapshot':
         await this.runManualAction(async () => {
           const token = this.loopToken;
-          const activeMode = await this.ensureSimulatorReady(token);
+          const { mode: activeMode } = await this.ensureSimulatorReady(token);
           if (this.disposed || this.loopToken !== token) return;
           this.postStatus('building', 'Capturing simulator frame…');
           await this.cli.run(['sim', 'shot', this.shotPath], this.dir);
@@ -733,10 +791,10 @@ export class LivePreviewPanel implements vscode.Disposable {
         if (!value) return;
         await this.runManualAction(async () => {
           const token = this.loopToken;
-          const activeMode = await this.ensureSimulatorReady(token);
+          const { mode: activeMode } = await this.ensureSimulatorReady(token);
           if (this.disposed || this.loopToken !== token) return;
           this.postStatus('building', 'Switching appearance to ' + value + '…');
-          await this.cli.run(['sim', 'ui', '--dir=' + this.dir, '--json', '--appearance=' + value], this.dir);
+          await this.cli.run(['sim', 'ui', '--dir=' + this.dir, ...(this.activeUdid ? ['--udid=' + this.activeUdid] : []), '--json', '--appearance=' + value], this.dir);
           if (this.disposed || this.loopToken !== token) return;
           if (this.liveStream) {
             this.postStatus('watching', 'Live (' + activeMode + ' · ' + value + ') · ' + new Date().toLocaleTimeString());
@@ -757,6 +815,8 @@ export class LivePreviewPanel implements vscode.Disposable {
   private cleanup(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.startupAbort?.abort();
+    this.startupAbort = undefined;
     this.stopLiveStream();
     this.loopToken++;
     this.stream?.stop();

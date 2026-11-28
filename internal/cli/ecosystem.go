@@ -87,7 +87,7 @@ func (a *App) ecosystem(c config.Config, op string, args []string) error {
 	defer cancel()
 	if op == "kmp" {
 		if sub == "run" {
-			udid, err = a.pipelineUDID(ep, udid)
+			udid, err = a.pipelineUDIDFor(ep, udid, dir)
 			if err != nil {
 				if !dry {
 					return err

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -38,6 +39,14 @@ type Runner func(context.Context, []string, []string) (string, error)
 func Execute(ctx context.Context, args, env []string) (string, error) {
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 2 * time.Second
 	b, e := cmd.CombinedOutput()
 	if e != nil {
 		return string(b), fmt.Errorf("%s: %w: %s", args[0], e, strings.TrimSpace(string(b)))
@@ -46,6 +55,8 @@ func Execute(ctx context.Context, args, env []string) (string, error) {
 }
 
 type App struct {
+	IsBlackburnPID       func(pid int) bool
+	SignalProcess        func(pid int, sig syscall.Signal) error
 	NewASC               func(asc.Credentials) *asc.Client
 	In                   io.Reader
 	ProbeHardware        func() (hardware.Report, error)
@@ -58,13 +69,62 @@ type App struct {
 	AvailableMiB         func() int64
 }
 type Session struct {
-	Viewer   string          `json:"viewer,omitempty"`
-	Mode     string          `json:"mode"`
-	Profile  config.Profile  `json:"profile"`
-	Endpoint config.Endpoint `json:"endpoint"`
-	Stage    string          `json:"stage"`
-	Device   string          `json:"device,omitempty"`
+	ProjectDevices map[string]string `json:"project_devices,omitempty"`
+	Viewer         string            `json:"viewer,omitempty"`
+	Mode           string            `json:"mode"`
+	Profile        config.Profile    `json:"profile"`
+	Endpoint       config.Endpoint   `json:"endpoint"`
+	Stage          string            `json:"stage"`
+	Device         string            `json:"device,omitempty"`
 }
+
+func canonicalProjectOwner(dir string) string {
+	if dir == "" || dir == "." {
+		dir, _ = os.Getwd()
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	for root := dir; ; root = filepath.Dir(root) {
+		if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+			return root
+		}
+		if filepath.Dir(root) == root {
+			break
+		}
+	}
+	return dir
+}
+func (s *Session) DeviceFor(dir string) string {
+	if len(s.ProjectDevices) > 0 {
+		return s.ProjectDevices[canonicalProjectOwner(dir)]
+	}
+	return s.Device
+}
+func (s *Session) SetDeviceFor(dir, udid string) {
+	if s.ProjectDevices == nil {
+		s.ProjectDevices = map[string]string{}
+	}
+	s.ProjectDevices[canonicalProjectOwner(dir)] = udid
+	s.Device = udid
+}
+func (s *Session) ClearDeviceFor(dir string) {
+	delete(s.ProjectDevices, canonicalProjectOwner(dir))
+	s.Device = ""
+	if len(s.ProjectDevices) == 1 {
+		for _, udid := range s.ProjectDevices {
+			s.Device = udid
+		}
+	}
+	if len(s.ProjectDevices) == 0 {
+		s.ProjectDevices = nil
+	}
+}
+func (s *Session) ClearAllDevices() { s.Device = ""; s.ProjectDevices = nil }
+
 type Check struct {
 	Name   string `json:"name"`
 	OK     bool   `json:"ok"`
@@ -111,7 +171,42 @@ func (a *App) longTimeout() time.Duration {
 	return 20 * time.Minute
 }
 func (a *App) json(v any) { _ = json.NewEncoder(a.Out).Encode(v) }
-func (a *App) lock() (func(), error) {
+
+type lockInfo struct {
+	PID       int    `json:"pid"`
+	Command   string `json:"command,omitempty"`
+	StartedAt string `json:"started_at,omitempty"`
+}
+
+func (a *App) readLockInfo() *lockInfo {
+	b, err := os.ReadFile(filepath.Join(a.StateDir, "operation.lock"))
+	var info lockInfo
+	if err != nil || json.Unmarshal(b, &info) != nil || info.PID <= 0 {
+		return nil
+	}
+	return &info
+}
+
+func (a *App) activeOperation() *lockInfo {
+	f, err := os.Open(filepath.Join(a.StateDir, "operation.lock"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		return nil
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return a.readLockInfo()
+	}
+	return nil
+}
+
+func (a *App) lock() (func(), error) { return a.lockOp("") }
+
+func (a *App) lockOp(op string) (func(), error) {
 	if e := os.MkdirAll(a.StateDir, 0700); e != nil {
 		return nil, e
 	}
@@ -121,10 +216,82 @@ func (a *App) lock() (func(), error) {
 	}
 	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		f.Close()
-		return nil, fail("RESOURCE_BUSY", "another Blackburn operation is in progress", 4)
+		if !errors.Is(e, syscall.EWOULDBLOCK) {
+			return nil, e
+		}
+		msg := "another Blackburn operation is in progress"
+		if holder := a.readLockInfo(); holder != nil {
+			msg += fmt.Sprintf(" (pid %d", holder.PID)
+			if holder.Command != "" {
+				msg += ": " + holder.Command
+			}
+			msg += ")"
+		}
+		return nil, fail("RESOURCE_BUSY", msg, 4)
+	}
+	if e = f.Truncate(0); e == nil {
+		_, e = f.Seek(0, 0)
+	}
+	if e == nil {
+		e = json.NewEncoder(f).Encode(lockInfo{PID: os.Getpid(), Command: op, StartedAt: time.Now().UTC().Format(time.RFC3339)})
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	if e != nil {
+		_ = f.Close()
+		return nil, e
 	}
 	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
 }
+func isStartupCommand(command string) bool {
+	args := strings.Fields(command)
+	return len(args) > 0 && (args[0] == "up" || (args[0] == "sim" && len(args) > 1 && args[1] == "up"))
+}
+
+func (a *App) isBlackburnPID(pid int) bool {
+	if pid <= 0 || pid == os.Getpid() {
+		return false
+	}
+	if a.IsBlackburnPID != nil {
+		return a.IsBlackburnPID(pid)
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	return err == nil && strings.Contains(filepath.Base(strings.SplitN(string(b), "\x00", 2)[0]), "blackburn")
+}
+
+func (a *App) signalProcess(pid int, sig syscall.Signal) error {
+	if a.SignalProcess != nil {
+		return a.SignalProcess(pid, sig)
+	}
+	return syscall.Kill(pid, sig)
+}
+
+func (a *App) lockDown() (func(), error) {
+	unlock, err := a.lockOp("down")
+	var busy *Failure
+	if !errors.As(err, &busy) || busy.Code != "RESOURCE_BUSY" {
+		return unlock, err
+	}
+	holder := a.readLockInfo()
+	if holder == nil || !isStartupCommand(holder.Command) || !a.isBlackburnPID(holder.PID) {
+		return nil, err
+	}
+	fmt.Fprintf(a.Err, "Canceling in-progress %s (pid %d)...\n", holder.Command, holder.PID)
+	if signalErr := a.signalProcess(holder.PID, syscall.SIGTERM); signalErr != nil {
+		return nil, signalErr
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		unlock, err = a.lockOp("down")
+		if !errors.As(err, &busy) || busy.Code != "RESOURCE_BUSY" {
+			return unlock, err
+		}
+	}
+	return nil, err
+}
+
 func (a *App) session() (Session, error) {
 	var s Session
 	b, e := os.ReadFile(filepath.Join(a.StateDir, "session.json"))
@@ -145,7 +312,12 @@ func (a *App) save(s Session) error {
 	return config.Atomic(filepath.Join(a.StateDir, "session.json"), b)
 }
 func (a *App) ssh(ep config.Endpoint, command string) (string, error) {
-	return a.call("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ep.SSH, command)
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	return a.sshContext(ctx, ep, command)
+}
+func (a *App) sshContext(ctx context.Context, ep config.Endpoint, command string) (string, error) {
+	return a.Run(ctx, []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ep.SSH, command}, a.Env)
 }
 func (a *App) docker(args ...string) (string, error) {
 	return a.call(append([]string{a.env("MACBOX_DOCKER", "docker")}, args...)...)
@@ -156,32 +328,44 @@ func (a *App) home() string {
 	return a.env("MACBOX_HOME", filepath.Join(config.Base("XDG_DATA_HOME", ".local/share"), "macbox"))
 }
 func (a *App) ctl(args ...string) (string, error) {
-	argv := []string{"exec", "-e", "HOME=" + filepath.Join(a.home(), "home"), a.container(), "bash", "-c", `. "$HOME/.cargo/env"; exec reims-ctl "$@"`, "reims-ctl"}
-	return a.docker(append(argv, args...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	return a.ctlContext(ctx, args...)
 }
-func (a *App) running() (bool, error) {
-	s, e := a.docker("inspect", "--format", "{{.State.Running}}", a.container())
+func (a *App) ctlContext(ctx context.Context, args ...string) (string, error) {
+	argv := []string{"exec", "-e", "HOME=" + filepath.Join(a.home(), "home"), a.container(), "bash", "-c", `. "$HOME/.cargo/env"; exec reims-ctl "$@"`, "reims-ctl"}
+	return a.Run(ctx, append([]string{a.env("MACBOX_DOCKER", "docker")}, append(argv, args...)...), a.Env)
+}
+func (a *App) vmState() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	return a.vmStateContext(ctx)
+}
+func (a *App) vmStateContext(ctx context.Context) (string, error) {
+	s, e := a.Run(ctx, []string{a.env("MACBOX_DOCKER", "docker"), "inspect", "--format", "{{.State.Running}}", a.container()}, a.Env)
 	if e != nil {
 		if strings.Contains(strings.ToLower(s+e.Error()), "no such") {
-			return false, nil
+			return "stopped", nil
 		}
-		return false, e
+		return "stopped", e
 	}
 	if strings.TrimSpace(s) != "true" {
-		return false, nil
+		return "stopped", nil
 	}
-	s, e = a.ctl("list")
+	s, e = a.ctlContext(ctx, "list")
 	if e != nil {
-		return false, e
+		return "stopped", e
 	}
 	for _, line := range strings.Split(s, "\n") {
 		f := strings.Fields(line)
 		if len(f) > 1 && f[0] == a.vm() {
-			return f[1] == "running", nil
+			return f[1], nil
 		}
 	}
-	return false, nil
+	return "stopped", nil
 }
+func (a *App) running() (bool, error) { state, err := a.vmState(); return state == "running", err }
+
 func (a *App) Main(args []string) int {
 	a.Env = append([]string{"PATH=" + filepath.Join(a.Root, "bin") + string(os.PathListSeparator) + a.env("PATH", os.Getenv("PATH"))}, withoutPath(a.Env)...)
 	wantJSON := false
@@ -240,6 +424,10 @@ func (a *App) dispatch(args []string) error {
 	}
 	cmd := args[0]
 	args = args[1:]
+	op := strings.Join(strings.Fields(cmd+" "+strings.Join(args, " ")), " ")
+	if len(op) > 256 {
+		op = op[:256]
+	}
 	switch cmd {
 	case "lsp", "debug", "preview":
 		return a.devx(c, cmd, args)
@@ -267,7 +455,7 @@ func (a *App) dispatch(args []string) error {
 		return a.view(args)
 	}
 	if cmd == "mode" || cmd == "config" {
-		unlock, e := a.lock()
+		unlock, e := a.lockOp(op)
 		if e != nil {
 			return e
 		}
@@ -321,7 +509,12 @@ func (a *App) dispatch(args []string) error {
 	if cmd != "up" && cmd != "down" && cmd != "sim" {
 		return fail("INVALID_ARGUMENT", "unknown command "+cmd, 2)
 	}
-	unlock, e := a.lock()
+	var unlock func()
+	if cmd == "down" {
+		unlock, e = a.lockDown()
+	} else {
+		unlock, e = a.lockOp(op)
+	}
 	if e != nil {
 		return e
 	}
@@ -345,7 +538,9 @@ func (a *App) dispatch(args []string) error {
 			if s.Mode == "" {
 				s = Session{Mode: m, Profile: p, Endpoint: ep}
 			}
-			return a.sim(&s, []string{"up"})
+			sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return a.simContext(sigCtx, &s, []string{"up"})
 		}
 		return nil
 	}
@@ -456,11 +651,16 @@ func (a *App) configuration(c config.Config, args []string) error {
 	return fail("INVALID_ARGUMENT", "usage: config get KEY|set KEY VALUE|show [--effective]|validate", 2)
 }
 func (a *App) prewarm(ep config.Endpoint) error {
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	return a.prewarmContext(ctx, ep)
+}
+func (a *App) prewarmContext(ctx context.Context, ep config.Endpoint) error {
 	if ep.Provider == "remote-mac" { // AppleParavirtGPU is a local VM workaround, not a physical-Mac dependency.
-		_, e := a.ssh(ep, "xcrun simctl list devices --json")
+		_, e := a.sshContext(ctx, ep, "xcrun simctl list devices --json")
 		return e
 	}
-	identity, e := a.ssh(ep, "sysctl -n kern.boottime && /usr/bin/shasum -a 256 /System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/MacOS/AppleParavirtGPUMetalIOGPUFamily")
+	identity, e := a.sshContext(ctx, ep, "sysctl -n kern.boottime && /usr/bin/shasum -a 256 /System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/Contents/MacOS/AppleParavirtGPUMetalIOGPUFamily")
 	if e != nil {
 		return fail("PREWARM_FAILED", e.Error(), 5)
 	}
@@ -470,8 +670,6 @@ func (a *App) prewarm(ep config.Endpoint) error {
 		return nil
 	}
 	env := append(append([]string{}, a.Env...), "BLACKBURN_SSH_ALIAS="+ep.SSH)
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
 	_, e = a.Run(ctx, []string{filepath.Join(a.Root, "scripts/blackburn-prewarm-metal.sh")}, env)
 	if e != nil {
 		return fail("PREWARM_FAILED", e.Error(), 5)
@@ -479,6 +677,10 @@ func (a *App) prewarm(ep config.Endpoint) error {
 	return config.Atomic(stamp, []byte(key))
 }
 func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) error {
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	ctx, cancel := context.WithTimeout(sigCtx, a.Timeout)
+	defer cancel()
 	if ep.Provider == "direct-ios" {
 		return fail("CAPABILITY_UNSUPPORTED", "direct iOS provider is experimental and not installed", 3)
 	}
@@ -498,9 +700,13 @@ func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) erro
 		fmt.Fprintln(a.Out, "Remote endpoint ready; no local VM allocated")
 		return nil
 	}
-	running, e := a.running()
+	state, e := a.vmState()
+	running := state == "running"
 	if e != nil {
 		return e
+	}
+	if state != "running" && state != "stopped" {
+		return fail("RESOURCE_BUSY", "VM state "+state+" is not cleanly stopped; resume and shut down first", 4)
 	}
 	if running {
 		if s.Mode != m || !reflect.DeepEqual(s.Profile, p) || s.Endpoint != ep {
@@ -511,10 +717,10 @@ func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) erro
 				return fail("UNMET_PREREQUISITE", err.Error(), 3)
 			}
 		}
-		if e = a.prewarm(ep); e != nil {
+		if e = a.prewarmContext(ctx, ep); e != nil {
 			return e
 		}
-		if s.Stage != "SIM_READY" {
+		if s.Stage != "SIM_READY" || s.DeviceFor("") == "" {
 			s.Stage = "PREWARMED"
 			if e = a.save(s); e != nil {
 				return e
@@ -531,10 +737,13 @@ func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) erro
 			return fail("UNMET_PREREQUISITE", e.Error(), 3)
 		}
 	}
-	// Cold-start admission includes 2 GiB runtime overhead and a 3 GiB host reserve.
+	// Cold-start admission reserves 1 GiB runtime overhead and 1 GiB host headroom
+	// beyond MemAvailable (which already excludes the running desktop and IDE).
+	const coldStartHeadroomMiB = 2048
 	available := a.available()
-	if available > 0 && available < int64(p.Memory+5120) {
-		return fail("MEMORY_ADMISSION_FAILED", fmt.Sprintf("need %d MiB available; have %d MiB", p.Memory+5120, available), 4)
+	need := int64(p.Memory + coldStartHeadroomMiB)
+	if available > 0 && available < need {
+		return fail("MEMORY_ADMISSION_FAILED", fmt.Sprintf("need %d MiB available (%d MiB guest + %d MiB headroom); have %d MiB", need, p.Memory, coldStartHeadroomMiB, available), 4)
 	}
 	c, e := config.Load(a.ConfigPath)
 	if e != nil {
@@ -581,28 +790,47 @@ func (a *App) up(m string, p config.Profile, ep config.Endpoint, s Session) erro
 	if e = a.save(s); e != nil {
 		return e
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
-	defer cancel()
 	out, e := a.Run(ctx, []string{filepath.Join(a.Root, "macbox/macbox"), "up"}, env)
 	fmt.Fprint(a.Err, out)
 	if e != nil {
 		return e
 	}
-	deadline := time.Now().Add(a.Timeout)
 	for {
-		if _, e = a.ssh(ep, "xcrun --find simctl"); e == nil {
+		if _, e = a.sshContext(ctx, ep, "xcrun --find simctl"); e == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			return fail("GUEST_UNAVAILABLE", "guest readiness deadline exceeded", 5)
+		if ctx.Err() != nil {
+			running, _ := a.running()
+			if !running {
+				_ = a.retireStoppedContainer()
+				s.Stage = "STOPPED"
+				s.ClearAllDevices()
+				if err := a.save(s); err != nil {
+					return err
+				}
+			}
+			return fail("GUEST_UNAVAILABLE", "startup canceled before guest became ready", 5)
 		}
-		time.Sleep(time.Second)
+		running, runErr := a.running()
+		if runErr == nil && !running {
+			_ = a.retireStoppedContainer()
+			s.Stage = "STOPPED"
+			s.ClearAllDevices()
+			if err := a.save(s); err != nil {
+				return err
+			}
+			return fail("GUEST_UNAVAILABLE", "macOS VM stopped before SSH became ready", 5)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 	}
 	s.Stage = "GUEST_READY"
 	if e = a.save(s); e != nil {
 		return e
 	}
-	if e = a.prewarm(ep); e != nil {
+	if e = a.prewarmContext(ctx, ep); e != nil {
 		return e
 	}
 	s.Stage = "PREWARMED"
@@ -674,7 +902,15 @@ func (a *App) applyProfile(p config.Profile) error {
 // retireStoppedContainer is called only after QEMU is observed stopped. Recreating
 // the container on the next up applies the selected native Wayland mount policy.
 func (a *App) retireStoppedContainer() error {
-	out, e := a.docker("inspect", "--format", "{{.State.Running}}", a.container())
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	return a.retireStoppedContainerContext(ctx)
+}
+func (a *App) retireStoppedContainerContext(ctx context.Context) error {
+	docker := func(args ...string) (string, error) {
+		return a.Run(ctx, append([]string{a.env("MACBOX_DOCKER", "docker")}, args...), a.Env)
+	}
+	out, e := docker("inspect", "--format", "{{.State.Running}}", a.container())
 	if e != nil {
 		if strings.Contains(strings.ToLower(out+e.Error()), "no such") {
 			return nil
@@ -682,11 +918,11 @@ func (a *App) retireStoppedContainer() error {
 		return e
 	}
 	if strings.TrimSpace(out) == "true" {
-		if _, e = a.docker("stop", a.container()); e != nil {
+		if _, e = docker("stop", a.container()); e != nil {
 			return e
 		}
 	}
-	_, e = a.docker("rm", a.container())
+	_, e = docker("rm", a.container())
 	return e
 }
 func isShutdownDisconnect(out string, err error) bool {
@@ -699,13 +935,27 @@ func isShutdownDisconnect(out string, err error) bool {
 	}
 	return strings.Contains(msg, "exit status 255") && strings.Contains(msg, "closed by remote host")
 }
+func isSSHBootUnreachable(out string, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(out + "\n" + err.Error())
+	for _, text := range []string{"kex_exchange_identification", "connection reset", "connection refused", "connection closed", "operation timed out", "connection timed out"} {
+		if strings.Contains(msg, text) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) down(s Session, timeout time.Duration) error {
 	if s.Endpoint.Provider == "remote-mac" {
-		if s.Device != "" {
-			if e := a.sim(&s, []string{"down"}); e != nil {
+		if s.Device != "" || len(s.ProjectDevices) > 0 || a.hasLocalSimClaims(&s) {
+			if _, e := a.macsim(&s, "release-all"); e != nil {
 				return e
 			}
 		}
+		s.ClearAllDevices()
 		s.Stage = "STOPPED"
 		if e := a.save(s); e != nil {
 			return e
@@ -716,50 +966,76 @@ func (a *App) down(s Session, timeout time.Duration) error {
 	if s.Endpoint.Provider == "direct-ios" {
 		return fail("CAPABILITY_UNSUPPORTED", "direct provider unavailable", 3)
 	}
-	running, e := a.running()
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	state, e := a.vmStateContext(ctx)
+	running := state == "running"
 	if e != nil {
 		return e
 	}
+	if state != "running" && state != "stopped" {
+		return fail("RESOURCE_BUSY", "VM state "+state+" cannot be safely stopped; resume and shut down first", 4)
+	}
 	if !running {
 		if s.Mode != "" {
-			if e = a.retireStoppedContainer(); e != nil {
+			if e = a.retireStoppedContainerContext(ctx); e != nil {
 				return e
 			}
 		}
 		fmt.Fprintln(a.Out, "VM already stopped")
 		s.Stage = "STOPPED"
-		s.Device = ""
+		if e = a.clearLocalSimClaims(&s); e != nil {
+			return e
+		}
+		s.ClearAllDevices()
 		return a.save(s)
 	}
 	if s.Mode == "" {
 		return fail("RESOURCE_BUSY", "refusing to shut down an unmanaged VM", 4)
 	}
+	starting := s.Stage == "STARTING"
 	s.Stage = "QUIESCING"
 	if e = a.save(s); e != nil {
 		return e
 	}
-	if out, e := a.ssh(s.Endpoint, "sudo -n shutdown -h now"); e != nil && !isShutdownDisconnect(out, e) {
-		return e
+	if out, e := a.sshContext(ctx, s.Endpoint, "sudo -n shutdown -h now"); e != nil && !isShutdownDisconnect(out, e) {
+		if !starting && !isSSHBootUnreachable(out, e) {
+			return e
+		}
+		if _, stopErr := a.ctlContext(ctx, "stop", a.vm()); stopErr != nil {
+			return e
+		}
 	}
-	deadline := time.Now().Add(timeout)
 	for {
-		running, e = a.running()
+		state, e = a.vmStateContext(ctx)
+		running = state == "running"
 		if e != nil {
 			return e
 		}
-		if !running {
+		if state == "stopped" {
 			break
+		}
+		if state != "running" {
+			return fail("RESOURCE_BUSY", "VM state "+state+" cannot be safely stopped; resume and shut down first", 4)
 		}
 		if time.Now().After(deadline) {
 			return fail("SHUTDOWN_TIMEOUT", "graceful shutdown timed out; VM retained, no forced stop attempted", 5)
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return fail("SHUTDOWN_TIMEOUT", "graceful shutdown timed out; VM retained, no forced stop attempted", 5)
+		case <-time.After(time.Second):
+		}
 	}
-	if e = a.retireStoppedContainer(); e != nil {
+	if e = a.retireStoppedContainerContext(ctx); e != nil {
 		return e
 	}
 	s.Stage = "STOPPED"
-	s.Device = ""
+	if e = a.clearLocalSimClaims(&s); e != nil {
+		return e
+	}
+	s.ClearAllDevices()
 	if e = a.save(s); e != nil {
 		return e
 	}
@@ -796,12 +1072,12 @@ func (a *App) status(desired string, asJSON bool) error {
 			observation = e.Error()
 		}
 	} else {
-		running, e := a.running()
+		observedState, e := a.vmState()
 		if e != nil {
 			state = "unknown"
 			observation = e.Error()
-		} else if running {
-			state = "running"
+		} else {
+			state = observedState
 		}
 	}
 	if state == "running" || state == "reachable" {
@@ -846,20 +1122,42 @@ func (a *App) status(desired string, asJSON bool) error {
 			}
 		}
 	}
+	leased := s.DeviceFor("")
 	var active any
 	for _, d := range devices {
-		if d["udid"] == s.Device {
-			active = s.Device
+		if d["udid"] == leased {
+			active = leased
 		}
 	}
-	result := map[string]any{"schema_version": 1, "leased_simulator": s.Device, "desired_mode": desired, "running_mode": nil, "vm_state": state, "stage": s.Stage, "active_simulator": active, "booted_simulators": devices, "viewer_type": viewer, "view_transport": transport, "viewer_observation": "provider presentation state; client connection not verified", "memory": memory, "diagnostic": observation}
+	result := struct {
+		SchemaVersion     int              `json:"schema_version"`
+		LeasedSimulator   string           `json:"leased_simulator"`
+		DesiredMode       string           `json:"desired_mode"`
+		RunningMode       any              `json:"running_mode"`
+		VMState           string           `json:"vm_state"`
+		Stage             string           `json:"stage"`
+		ActiveSimulator   any              `json:"active_simulator"`
+		BootedSimulators  []map[string]any `json:"booted_simulators"`
+		ViewerType        string           `json:"viewer_type"`
+		ViewTransport     string           `json:"view_transport"`
+		ViewerObservation string           `json:"viewer_observation"`
+		Memory            map[string]any   `json:"memory"`
+		Diagnostic        string           `json:"diagnostic"`
+		ActiveOperation   *lockInfo        `json:"active_operation,omitempty"`
+	}{
+		SchemaVersion: 1, LeasedSimulator: leased, DesiredMode: desired,
+		VMState: state, Stage: s.Stage, ActiveSimulator: active, BootedSimulators: devices,
+		ViewerType: viewer, ViewTransport: transport,
+		ViewerObservation: "provider presentation state; client connection not verified",
+		Memory:            memory, Diagnostic: observation, ActiveOperation: a.activeOperation(),
+	}
 	if s.Mode != "" && (state == "running" || state == "reachable") {
-		result["running_mode"] = s.Mode
+		result.RunningMode = s.Mode
 	}
 	if asJSON {
 		a.json(result)
 	} else {
-		fmt.Fprintf(a.Out, "Mode: %v (default %s)\nVM: %s; stage: %s\nSimulator: %s\nViewer: %s (%s; client connection unverified)\nMemory: guest %d MiB; host available %d MiB\n", result["running_mode"], desired, state, s.Stage, s.Device, viewer, transport, s.Profile.Memory, memAvailable())
+		fmt.Fprintf(a.Out, "Mode: %v (default %s)\nVM: %s; stage: %s\nSimulator: %s\nViewer: %s (%s; client connection unverified)\nMemory: guest %d MiB; host available %d MiB\n", result.RunningMode, desired, state, s.Stage, leased, viewer, transport, s.Profile.Memory, memAvailable())
 		if observation != "" {
 			fmt.Fprintln(a.Out, observation)
 		}

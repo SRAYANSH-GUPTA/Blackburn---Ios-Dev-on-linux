@@ -58,7 +58,7 @@ func (a *App) simInteractive(s *Session, args []string) error {
 	if s.Endpoint.Provider == "direct-ios" {
 		return fail("CAPABILITY_UNSUPPORTED", "direct iOS provider unavailable", 3)
 	}
-	if s.Device == "" || s.Stage == "STOPPED" {
+	if s.DeviceFor("") == "" || s.Stage == "STOPPED" {
 		return fail("SIMULATOR_REQUIRED", "no leased simulator; run blackburn sim up first", 3)
 	}
 	_, err := a.macsim(s, append([]string{"ad"}, input...)...)

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { BlackburnCli, buildActionArgs } from './blackburnCli';
+import { BlackburnCli, buildActionArgs, parseJsonOutput } from './blackburnCli';
 import { LivePreviewPanel } from './livePreviewPanel';
 import { ProjectTreeProvider, SimulatorTreeProvider, SigningTreeProvider, ToolchainTreeProvider } from './sidebarProviders';
 import { XcodePanel } from './xcodePanel';
@@ -26,16 +26,19 @@ export function activate(context: vscode.ExtensionContext): void {
     return projectDir;
   }
   let operation = false;
+  let activeLifecycle: Promise<void> | undefined;
   const register = (id: string, fn: (...args: unknown[]) => Promise<void> | void, exclusive = false) => {
     context.subscriptions.push(vscode.commands.registerCommand('blackburn.' + id, async (...args: unknown[]) => {
       if (exclusive && operation) { void vscode.window.showInformationMessage('A Blackburn operation is already running.'); return; }
       if (exclusive) operation = true;
+      let lifecycleDone: (() => void) | undefined;
+      if (exclusive) activeLifecycle = new Promise(resolve => { lifecycleDone = resolve; });
       try { await fn(...args); }
       catch (error) { const message = error instanceof Error ? error.message : String(error); XcodePanel.notice(message, true); void vscode.window.showErrorMessage(message); }
-      finally { if (exclusive) operation = false; }
+      finally { if (exclusive) { activeLifecycle = undefined; lifecycleDone?.(); operation = false; } }
     }));
   };
-  const run = async (args: string[], cwd: string) => { output.show(true); await cli.run(args, cwd); refresh(); XcodePanel.notice('Completed: ' + args.slice(0, 2).join(' ')); };
+  const run = async (args: string[], cwd: string) => { output.show(true); try { await cli.run(args, cwd); XcodePanel.notice('Completed: ' + args.slice(0, 2).join(' ')); } finally { refresh(); } };
   register('openWorkspace', async () => { XcodePanel.open(cli, await workspace(), 'general', refresh); });
   register('openSection', async section => {
     let target = section instanceof vscode.TreeItem ? section.command?.arguments?.[0] : section;
@@ -49,19 +52,25 @@ export function activate(context: vscode.ExtensionContext): void {
   register('refresh', refresh);
   const launchWayland = async () => {
     const cwd = await workspace();
+    let status: Record<string, unknown> = {};
+    try { status = parseJsonOutput(await cli.run(['status', '--json'], cwd)) as Record<string, unknown>; } catch {}
+    if (status?.vm_state === 'running' && (status.running_mode === 'headless' || status.viewer_type === 'none')) {
+      await run(['view', 'set', 'native', '--allow-restart'], cwd);
+      return;
+    }
     await run(['up', '--mode=local', '--wait=simulator'], cwd);
     await run(['view', 'set', 'native'], cwd);
   };
   register('startLivePreview', async () => {
     const cwd = await workspace();
     const mode = vscode.workspace.getConfiguration('blackburn').get<string>('defaultMode', 'local');
-    LivePreviewPanel.open(cli, cwd, mode, refresh);
+    LivePreviewPanel.open(cli, cwd, mode, refresh, () => activeLifecycle ?? Promise.resolve());
   });
   register('stopLivePreview', () => { LivePreviewPanel.stop(); refresh(); });
   register('launchWaylandSimulator', launchWayland, true);
   register('openSimulator', launchWayland, true);
   register('startHeadless', async () => { await run(['up', '--mode=headless', '--wait=simulator'], await workspace()); }, true);
-  register('stopVm', async () => { await run(['down'], await workspace()); }, true);
+  register('stopVm', async () => { await LivePreviewPanel.stop(); await run(['down'], await workspace()); }, true);
   register('buildAndRun', async () => {
     const cwd = await workspace();
     const mode = vscode.workspace.getConfiguration('blackburn').get<string>('defaultMode', 'local');

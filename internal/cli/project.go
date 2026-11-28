@@ -268,7 +268,7 @@ func (a *App) projectPipeline(c config.Config, op string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if op == "logs" {
-		udid, err = a.pipelineUDID(ep, udid)
+		udid, err = a.pipelineUDIDFor(ep, udid, dir)
 		if err != nil {
 			return err
 		}
@@ -287,7 +287,7 @@ func (a *App) projectPipeline(c config.Config, op string, args []string) error {
 		return e
 	}
 	if op == "test" {
-		udid, err = a.pipelineUDID(ep, udid)
+		udid, err = a.pipelineUDIDFor(ep, udid, dir)
 		if err != nil {
 			return err
 		}
@@ -300,7 +300,7 @@ func (a *App) projectPipeline(c config.Config, op string, args []string) error {
 			return e
 		}
 		if s.Stage != "STOPPED" && s.Endpoint.SSH == ep.SSH {
-			udid = s.Device
+			udid = s.DeviceFor(dir)
 		}
 	}
 	dir, framework, err = detectFramework(dir, framework)

@@ -22,7 +22,7 @@ const html = renderXcodeWebviewHtml(nonce, 'general', '</script><img src=x onerr
 
 async function workspaceHarness() {
   const mockUrl = moduleUrl(`
-    export { buildActionArgs } from ${JSON.stringify(cliUrl)};
+    export { buildActionArgs, parseJsonOutput } from ${JSON.stringify(cliUrl)};
     export const state = { calls: [], commands: new Map(), patterns: [], files: [], notices: [], info: {}, mode: undefined, liveOpen: [], liveStopped: 0, liveRunning: false };
     const disposable = () => ({ dispose() {} });
     export class EventEmitter { event = () => disposable(); fire() {} dispose() {} }
@@ -53,13 +53,13 @@ async function workspaceHarness() {
     export const StatusBarAlignment = { Left: 1 };
     export const ViewColumn = { One: 1, Beside: 2 };
     export class BlackburnCli {
-      async run(args) { state.calls.push(args); return JSON.stringify(state.info); }
+      async run(args) { if (args[0] === "down") { state.stoppedBeforeDown = state.liveStopped > 0 && !state.liveRunning; } state.calls.push(args); if (state.run) return state.run(args); return JSON.stringify(state.info); }
       dispose() {}
     }
     export class XcodePanel { static notice(text) { state.notices.push(text); } static progress() {} static close() {} static sync() {} }
     export class LivePreviewPanel {
       static isRunning() { return state.liveRunning; }
-      static open(_cli, dir, mode) { state.liveRunning = true; state.liveOpen.push({ dir, mode }); }
+      static open(_cli, dir, mode, _refresh, waitForLifecycle) { state.waitForLifecycle = waitForLifecycle; state.liveRunning = true; state.liveOpen.push({ dir, mode }); }
       static stop() { state.liveRunning = false; state.liveStopped++; }
       static close() { state.liveRunning = false; }
     }
@@ -327,20 +327,20 @@ test('LivePreviewPanel reuses running headless VM and leases simulator when need
     {
       name: 'already-running headless VM with SIM_READY and leased simulator',
       openMode: 'local',
-      status: { vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-123' },
+      status: { vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-123', active_simulator: 'SIM-123' },
       wantRunCalls: [['status', '--json']]
     },
     {
       name: 'already-running headless VM without leased simulator',
       openMode: 'local',
       status: { vm_state: 'running', running_mode: 'headless', stage: 'GUEST_READY', leased_simulator: '' },
-      wantRunCalls: [['status', '--json'], ['sim', 'up']]
+      wantRunCalls: [['status', '--json'], ['sim', 'up'], ['status', '--json']]
     },
     {
       name: 'stopped VM',
       openMode: 'headless',
       status: { vm_state: 'stopped' },
-      wantRunCalls: [['status', '--json'], ['up', '--mode=headless', '--wait=simulator']]
+      wantRunCalls: [['status', '--json'], ['up', '--mode=headless', '--wait=simulator'], ['status', '--json']]
     }
   ];
   for (const tc of cases) {
@@ -352,7 +352,7 @@ test('LivePreviewPanel reuses running headless VM and leases simulator when need
       async run(args) {
         runCalls.push(args);
         if (args[0] === 'status') return JSON.stringify(tc.status);
-        return 'ok';
+        return 'SIM-123';
       },
       spawnStream(args) {
         streamArgs = args;
@@ -366,6 +366,10 @@ test('LivePreviewPanel reuses running headless VM and leases simulator when need
       assert.deepEqual(runCalls, tc.wantRunCalls, tc.name);
       assert.equal(streamArgs[0], 'preview', tc.name);
       assert.equal(streamArgs[1], '--dir=/project', tc.name);
+      if (tc.status.vm_state === 'running') {
+        assert.equal(streamArgs[2], '--udid=SIM-123', tc.name);
+        streamArgs = [...streamArgs.slice(0, 2), ...streamArgs.slice(3)];
+      }
       assert.equal(streamArgs[2], '--json', tc.name);
       assert.equal(streamArgs[3], '--initial', tc.name);
       assert.match(streamArgs[4], /^--shot-out=.*\.png$/, tc.name);
@@ -397,7 +401,7 @@ async function previewHarness() {
   const fakeCli = {
     async run(args) {
       calls.push(args);
-      if (args[0] === 'status') return JSON.stringify({ vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-123' });
+      if (args[0] === 'status') return JSON.stringify({ vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-123', active_simulator: 'SIM-123' });
       if (args[0] === 'preview') {
         assert.ok(streams.every(s => s.exited), 'watcher must exit before manual build');
         order.push('manual');
@@ -420,7 +424,7 @@ async function previewHarness() {
   };
   LivePreviewPanel.open(fakeCli, '/project');
   await waitFor(() => streams.length === 1);
-  writeFileSync(streams[0].args[4].slice('--shot-out='.length), 'png');
+  writeFileSync(streams[0].args.find(a => a.startsWith('--shot-out=')).slice('--shot-out='.length), 'png');
   return { LivePreviewPanel, state, streams, calls, order, holdManual() { manual = deferred(); return manual; } };
 }
 
@@ -487,7 +491,7 @@ test('manual rebuild waits for watcher exit, disables hot reload and resumes aft
     h.streams[0].exit();
     await waitFor(() => h.calls.some(a => a[0] === 'preview'));
     const args = h.calls.find(a => a[0] === 'preview');
-    assert.deepEqual(args, ['preview', '--dir=/project', '--once', '--hot-reload=false', '--json', h.streams[0].args[4]]);
+    assert.deepEqual(args, ['preview', '--dir=/project', '--udid=SIM-123', '--once', '--hot-reload=false', '--json', h.streams[0].args.find(a => a.startsWith('--shot-out='))]);
     for (const type of ['rebuild', 'snapshot', 'appearance', 'start']) h.state.receive({ type, value: 'dark' });
     assert.equal(h.calls.filter(a => a[0] === 'preview').length, 1);
     assert.equal(h.calls.some(a => a[0] === 'sim'), false);
@@ -650,7 +654,7 @@ async function liveHarness() {
   const fakeCli = {
     async run(args) {
       calls.push(args);
-      if (args[0] === 'status') return JSON.stringify({ vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM' });
+      if (args[0] === 'status') return JSON.stringify({ vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM', active_simulator: 'SIM' });
       if (args[0] === 'preview') assert.ok(streams.every(s => s.exited));
       return '{}';
     },
@@ -675,9 +679,9 @@ test('live preview bounds frames, replays metadata, validates HID and pings on b
   const h = await liveHarness();
   try {
     const live = h.binaries[0];
-    assert.deepEqual(live.args, ['sim', 'stream', '--fps=24', '--max-width=420', '--quality=75']);
+    assert.deepEqual(live.args, ['sim', 'stream', '--fps=24', '--max-width=420', '--quality=75', '--udid=SIM']);
     assert.equal(live.cwd, '/project');
-    assert.deepEqual(h.streams[0].args, ['preview', '--dir=/project', '--json', '--initial', '--poll=80ms', '--debounce=100ms']);
+    assert.deepEqual(h.streams[0].args, ['preview', '--dir=/project', '--udid=SIM', '--json', '--initial', '--poll=80ms', '--debounce=100ms']);
     h.state.messages = [];
     live.chunk(frameBytes(Buffer.from('first')));
     live.chunk(Buffer.concat([frameBytes(Buffer.from('stale')), frameBytes(Buffer.from('latest'))]));
@@ -731,7 +735,7 @@ test('live rebuild waits for watcher exit while video remains active and resumes
     assert.equal(h.calls.some(a => a[0] === 'preview'), false);
     h.streams[0].exit();
     await waitFor(() => h.streams.length === 2);
-    assert.deepEqual(h.calls.find(a => a[0] === 'preview'), ['preview', '--dir=/project', '--once', '--hot-reload=false', '--json']);
+    assert.deepEqual(h.calls.find(a => a[0] === 'preview'), ['preview', '--dir=/project', '--udid=SIM', '--once', '--hot-reload=false', '--json']);
     assert.equal(h.binaries.length, 1);
     assert.deepEqual(h.binaries[0].writes, ['PING\n']);
     h.LivePreviewPanel.close();
@@ -912,7 +916,7 @@ test('live simulator forwards frame size, strips macbox device suffix, and switc
       calls.push(args);
       if (args[0] === 'status') {
         return JSON.stringify({
-          vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-9',
+          vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-9', active_simulator: 'SIM-9',
           booted_simulators: [{ udid: 'SIM-9', name: 'iPhone 17 Pro (macbox slim 2)' }]
         });
       }
@@ -949,4 +953,242 @@ test('live simulator forwards frame size, strips macbox device suffix, and switc
     assert.ok(calls.some(a => a[0] === 'sim' && a[1] === 'ui' && a.includes('--appearance=dark')));
     assert.deepEqual(binaries[0].writes, ['PING\n']);
   } finally { h.LivePreviewPanel.close(); }
+});
+
+
+test('Stop VM stops LivePreviewPanel before running down', async () => {
+  const { state } = await workspaceHarness();
+  state.liveRunning = true;
+  await state.commands.get('blackburn.stopVm')();
+  assert.equal(state.liveStopped, 1);
+  assert.equal(state.stoppedBeforeDown, true);
+  assert.deepEqual(state.calls[0], ['down']);
+});
+
+async function readinessHarness(run) {
+  const h = await workspaceHarness();
+  h.workspace.isTrusted = false;
+  h.LivePreviewPanel.open({ run }, '/project');
+  h.workspace.isTrusted = true;
+  h.state.messages = [];
+  return { ...h, panel: h.LivePreviewPanel.current };
+}
+
+test('SIM_READY requires observed boot of the leased simulator', async () => {
+  for (const observed of [{ active_simulator: null }, { booted_simulators: [{ udid: 'OTHER' }] }]) {
+    const calls = [];
+    const h = await readinessHarness(async args => {
+      calls.push(args);
+      return args[0] === 'status'
+        ? JSON.stringify({ vm_state: 'running', running_mode: 'hybrid', stage: 'SIM_READY', leased_simulator: 'SIM-123', ...observed })
+        : 'SIM-123\n';
+    });
+    try {
+      assert.deepEqual(await h.panel.ensureSimulatorReady(), { mode: 'hybrid', udid: 'SIM-123' });
+      assert.deepEqual(calls, [['status', '--json'], ['sim', 'up'], ['status', '--json']]);
+    } finally { h.LivePreviewPanel.close(); }
+  }
+});
+
+test('startup waits for active up operations before reusing the ready simulator', async () => {
+  for (const command of ['up --mode=headless', 'sim up']) {
+    const calls = [];
+    let reads = 0;
+    const h = await readinessHarness(async args => {
+      calls.push(args);
+      assert.equal(args[0], 'status', 'must not collide with the active operation');
+      return JSON.stringify(++reads === 1
+        ? { vm_state: 'starting', active_operation: { command } }
+        : { vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM', active_simulator: 'SIM' });
+    });
+    try {
+      const ready = h.panel.ensureSimulatorReady();
+      await waitFor(() => h.state.messages.some(m => m.text === 'Waiting for Blackburn startup…'));
+      assert.equal(calls.length, 1);
+      assert.deepEqual(await ready, { mode: 'headless', udid: 'SIM' });
+      assert.equal(calls.length, 2);
+    } finally { h.LivePreviewPanel.close(); }
+  }
+});
+
+test('Stop aborts and awaits in-flight simulator startup without reporting an error', async () => {
+  const h = await workspaceHarness();
+  const started = deferred(), finished = deferred();
+  let signal, settled = false, spawned = false;
+  h.LivePreviewPanel.open({
+    async run(args, _cwd, _env, abortSignal) {
+      if (args[0] === 'status') return '{"vm_state":"running"}';
+      assert.deepEqual(args, ['sim', 'up']);
+      signal = abortSignal;
+      started.resolve();
+      try {
+        await new Promise((_, reject) => signal.addEventListener('abort', () => {
+          finished.promise.then(() => reject(new Error('Operation cancelled')));
+        }, { once: true }));
+      } finally { settled = true; }
+    },
+    spawnStream() { spawned = true; return { stop() {} }; }
+  }, '/project');
+  try {
+    await started.promise;
+    let stopped = false;
+    const stop = h.LivePreviewPanel.stop().then(() => { stopped = true; });
+    assert.equal(signal.aborted, true);
+    await Promise.resolve();
+    assert.equal(stopped, false);
+    assert.equal(settled, false);
+    finished.resolve();
+    await stop;
+    assert.equal(settled, true);
+    assert.equal(spawned, false);
+    assert.equal(h.LivePreviewPanel.isRunning(), false);
+    assert.equal(h.state.messages.some(m => m.type === 'error'), false);
+  } finally { finished.resolve(); h.LivePreviewPanel.close(); }
+});
+
+test('stream non-zero exit reports an error and built events fetch fallback screenshots', async () => {
+  const h = await liveHarness();
+  try {
+    const panel = h.LivePreviewPanel.current;
+    h.binaries[0].exit(7, null);
+    assert.ok(h.state.messages.some(m => m.type === 'error' && m.text === 'Live simulator stream exited with code 7'));
+    assert.equal(h.LivePreviewPanel.isRunning(), true);
+    assert.equal(h.streams[0].stopped, false);
+    assert.equal(panel.liveStream, undefined);
+    assert.equal(panel.pendingLiveFrame, undefined);
+    assert.equal(panel.liveFrameInFlight, false);
+    writeFileSync(panel.shotPath, 'fallback-png');
+    h.streams[0].line('{"Kind":"built"}');
+    await waitFor(() => h.state.messages.some(m => m.type === 'frame'));
+    assert.ok(h.calls.some(a => a[0] === 'sim' && a[1] === 'shot'));
+    assert.equal(h.state.messages.find(m => m.type === 'frame').dataUrl, 'data:image/png;base64,' + Buffer.from('fallback-png').toString('base64'));
+  } finally { h.LivePreviewPanel.close(); }
+});
+
+test('device names match only the active or leased UDID', async () => {
+  const h = await readinessHarness(async () => '{}');
+  try {
+    const booted_simulators = [{ udid: 'OTHER', name: 'Wrong iPhone' }, { udid: 'LEASED', name: 'Leased iPhone' }, { udid: 'ACTIVE', name: 'Active iPhone (macbox slim)' }];
+    assert.equal(h.panel.extractDeviceName({ leased_simulator: 'MISSING', booted_simulators }), undefined);
+    assert.equal(h.panel.extractDeviceName({ active_simulator: 'MISSING', leased_simulator: 'LEASED', booted_simulators }), undefined);
+    assert.equal(h.panel.extractDeviceName({ booted_simulators }), undefined);
+    assert.equal(h.panel.extractDeviceName({ active_simulator: '  ', leased_simulator: 'LEASED', booted_simulators }), 'Leased iPhone');
+    assert.equal(h.panel.extractDeviceName({ active_simulator: 'ACTIVE', leased_simulator: 'LEASED', booted_simulators }), 'Active iPhone');
+  } finally { h.LivePreviewPanel.close(); }
+});
+
+test('Wayland launch restarts headless presentation through view set native', async () => {
+  for (const info of [{ vm_state: 'running', running_mode: 'headless' }, { vm_state: 'running', viewer_type: 'none' }, { vm_state: 'stopped' }]) {
+    const { state } = await workspaceHarness();
+    state.info = info;
+    await state.commands.get('blackburn.launchWaylandSimulator')();
+    assert.deepEqual(state.calls, info.vm_state === 'running'
+      ? [['status', '--json'], ['view', 'set', 'native', '--allow-restart']]
+      : [['status', '--json'], ['up', '--mode=local', '--wait=simulator'], ['view', 'set', 'native']]);
+  }
+});
+
+test('sidebar refresh ignores stale loads without clearing the current pending load', async () => {
+  const { ProjectTreeProvider } = await workspaceHarness();
+  const requests = [];
+  const tree = new ProjectTreeProvider({ run() { const request = deferred(); requests.push(request); return request.promise; } }, () => '/project');
+  const old = tree.getChildren();
+  tree.refresh();
+  const current = tree.getChildren();
+  requests[0].resolve('{"Name":"Old","BundleID":"old"}');
+  await old;
+  assert.equal(tree.getChildren(), current);
+  assert.equal(requests.length, 2);
+  requests[1].resolve('{"Name":"New","BundleID":"new"}');
+  assert.equal((await current)[0].label, 'New');
+  assert.equal((await tree.getChildren())[0].label, 'New');
+  assert.equal(requests.length, 2);
+  tree.refresh();
+  const stale = tree.getChildren();
+  tree.refresh();
+  const fresh = tree.getChildren();
+  requests[3].resolve('{"Name":"Newest","BundleID":"newest"}');
+  await fresh;
+  requests[2].resolve('{"Name":"Stale","BundleID":"stale"}');
+  await stale;
+  assert.equal((await tree.getChildren())[0].label, 'Newest');
+});
+
+test('CLI run kills its child on abort and removes its listener on completion', async t => {
+  const children = [];
+  const fake = t.mock.method(childProcess, 'execFile', (_binary, _args, _options, callback) => {
+    const child = { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: { end() {} }, kills: [], kill(signal) { this.kills.push(signal); }, callback };
+    children.push(child);
+    return child;
+  });
+  syncBuiltinESMExports();
+  const runner = new cli.BlackburnCli(() => 'blackburn', { append() {} });
+  try {
+    const already = new AbortController();
+    already.abort();
+    await assert.rejects(runner.run([], root, {}, already.signal), /^Error: Operation cancelled$/);
+    assert.equal(children.length, 0);
+    const controller = new AbortController();
+    const running = runner.run(['sim', 'up'], root, {}, controller.signal);
+    controller.abort();
+    await assert.rejects(running, /^Error: Operation cancelled$/);
+    assert.deepEqual(children[0].kills, ['SIGTERM']);
+    children[0].callback(new Error('terminated'), '');
+    const complete = new AbortController();
+    const done = runner.run(['status'], root, {}, complete.signal);
+    children[1].callback(null, '{}');
+    assert.equal(await done, '{}');
+    complete.abort();
+    assert.deepEqual(children[1].kills, []);
+    runner.dispose();
+    assert.deepEqual(children[0].kills, ['SIGTERM']);
+  } finally { fake.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('remote readiness preserves mode and paused VMs fail clearly', async () => {
+  for (const vm_state of ['reachable', 'paused']) {
+    const calls = [];
+    const h = await readinessHarness(async args => { calls.push(args); return JSON.stringify({ vm_state, running_mode: 'hybrid', stage: 'SIM_READY', leased_simulator: 'SIM', booted_simulators: [{ udid: 'SIM', name: 'Remote iPhone' }] }); });
+    try {
+      if (vm_state === 'paused') await assert.rejects(h.panel.ensureSimulatorReady(), /macOS VM is paused; resume it first\./);
+      else assert.deepEqual(await h.panel.ensureSimulatorReady(), { mode: 'hybrid', udid: 'SIM' });
+      assert.deepEqual(calls, [['status', '--json']]);
+    } finally { h.LivePreviewPanel.close(); }
+  }
+});
+
+test('preview waits for lifecycle commands and Stop can cancel that wait', async () => {
+  const h = await workspaceHarness();
+  const lifecycle = deferred();
+  let reads = 0, spawned = false;
+  h.LivePreviewPanel.open({
+    async run() { reads++; return '{}'; },
+    spawnStream() { spawned = true; return { stop() {} }; }
+  }, '/project', 'local', () => {}, () => lifecycle.promise);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(reads, 0);
+    await h.LivePreviewPanel.stop();
+    assert.equal(spawned, false);
+    assert.equal(h.LivePreviewPanel.isRunning(), false);
+    assert.equal(h.state.messages.some(m => m.type === 'error'), false);
+  } finally { lifecycle.resolve(); h.LivePreviewPanel.close(); }
+});
+
+test('extension passes a lifecycle barrier to preview and clears it after exclusive work', async () => {
+  const { state } = await workspaceHarness();
+  const startup = deferred();
+  state.run = () => startup.promise;
+  const command = state.commands.get('blackburn.startHeadless')();
+  await waitFor(() => state.calls.length === 1);
+  await state.commands.get('blackburn.startLivePreview')();
+  let released = false;
+  const waiting = state.waitForLifecycle().then(() => { released = true; });
+  await Promise.resolve();
+  assert.equal(released, false);
+  startup.resolve('{}');
+  await command;
+  await waiting;
+  assert.equal(released, true);
+  await state.waitForLifecycle();
 });

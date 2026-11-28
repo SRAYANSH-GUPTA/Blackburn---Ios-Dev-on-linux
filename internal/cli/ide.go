@@ -150,15 +150,15 @@ func (a *App) ide(c config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = a.sim(&s, []string{"up"}); err != nil {
+	if err = a.simFor(context.Background(), &s, []string{"up"}, dir); err != nil {
 		return err
 	}
 	// Verify the explicit leased device is ready rather than trusting SSH alone.
-	if _, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.Device)+" -b"); err != nil {
+	if _, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.DeviceFor(dir))+" -b"); err != nil {
 		return err
 	}
-	command[len(command)-2] = s.Device
-	result["device"] = s.Device
+	command[len(command)-2] = s.DeviceFor(dir)
+	result["device"] = s.DeviceFor(dir)
 	b, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return err
@@ -291,7 +291,7 @@ func (a *App) multiIDE(c config.Config, op, dir, framework, mode string, dry, as
 	if err != nil {
 		return err
 	}
-	result["device"] = s.Device
+	result["device"] = s.DeviceFor(dir)
 	return a.pipelineResult(result, nil, asJSON)
 }
 func (a *App) multiIDEStatus(dir, framework string, asJSON bool) error {

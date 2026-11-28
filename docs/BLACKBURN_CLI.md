@@ -82,8 +82,8 @@ command. `MACBOX_HOME`, `MACBOX_CONTAINER`, `MACBOX_VM`, `MACBOX_DOCKER`,
 
 ## Lifecycle, diagnostics, and simulator behavior
 
-Cold local starts require available host memory of guest allocation + 2 GiB runtime
-allowance + 3 GiB host reserve. Settings are applied only after observing the VM
+Cold local starts require available host memory (`MemAvailable`) of guest allocation +
+2 GiB headroom (1 GiB runtime allowance + 1 GiB host reserve). Settings are applied only after observing the VM
 stopped. The previous `vm.toml` is retained as `vm.toml.blackburn-backup`.
 CPU count, memory, display resolution, QEMU offscreen display, and persistent
 `REIMS_VGPU_WINDOW` are updated without replacing other provider flags.
