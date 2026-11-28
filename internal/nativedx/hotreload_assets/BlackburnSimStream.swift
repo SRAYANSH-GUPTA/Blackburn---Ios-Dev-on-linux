@@ -322,5 +322,6 @@ let input = Thread {
     }
     DispatchQueue.main.async { stop() }
 }
+sendOrientation(1)
 input.start()
 RunLoop.main.run()

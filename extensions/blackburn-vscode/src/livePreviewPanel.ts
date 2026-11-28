@@ -51,12 +51,14 @@ button:focus-visible{box-shadow:0 0 0 2px #0a84ff}
 .device-heading strong{font-size:12px;font-weight:600;color:#f5f5f7;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .device-res{font-size:11px;color:#8e8e93;font-variant-numeric:tabular-nums;white-space:nowrap}
 .device-res:empty{display:none}
+@keyframes apple-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes apple-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
 .status{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:500;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.09);color:#98989d;white-space:nowrap}
 .status::before{content:"";width:6.5px;height:6.5px;border-radius:50%;background:#6e6e73;flex:none}
 .status[data-state="building"]{color:#ffd60a;border-color:rgba(255,214,10,0.28);background:rgba(255,214,10,0.10)}
-.status[data-state="building"]::before{background:#ffd60a;box-shadow:0 0 8px rgba(255,214,10,0.65)}
+.status[data-state="building"]::before{width:8.5px;height:8.5px;background:transparent;border:1.5px solid rgba(255,214,10,0.28);border-top-color:#ffd60a;box-shadow:none;animation:apple-spin .75s linear infinite}
 .status[data-state="watching"]{color:#30d158;border-color:rgba(48,209,88,0.28);background:rgba(48,209,88,0.10)}
-.status[data-state="watching"]::before{background:#30d158;box-shadow:0 0 8px rgba(48,209,88,0.65)}
+.status[data-state="watching"]::before{background:#30d158;box-shadow:0 0 8px rgba(48,209,88,0.65);animation:apple-pulse 2.2s ease-in-out infinite}
 .status[data-state="error"]{color:#ff453a;border-color:rgba(255,69,58,0.34);background:rgba(255,69,58,0.12)}
 .status[data-state="error"]::before{background:#ff453a;box-shadow:0 0 8px rgba(255,69,58,0.65)}
 .error-banner{margin:8px 14px 0;padding:8px 12px;border-radius:10px;border:1px solid rgba(255,69,58,0.40);background:rgba(255,69,58,0.12);color:#ff6961;white-space:pre-wrap;overflow-wrap:anywhere;font:11.5px/1.45 var(--vscode-editor-font-family,ui-monospace,SFMono-Regular,monospace);max-height:96px;overflow:auto;flex:none}
@@ -90,12 +92,14 @@ button:focus-visible{box-shadow:0 0 0 2px #0a84ff}
 .icon-btn{width:28px;height:28px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:rgba(245,245,247,0.88);transition:background .14s ease,color .14s ease,transform .08s ease}
 .icon-btn:hover{background:rgba(255,255,255,0.13);color:#fff}
 .icon-btn:active{transform:scale(0.90);background:rgba(255,255,255,0.18)}
-.toggle-btn{background:#0a84ff;color:#fff;box-shadow:0 2px 8px rgba(10,132,255,0.40),inset 0 1px 0 rgba(255,255,255,0.28)}
+.toggle-btn{width:auto;height:28px;padding:0 11px;gap:5px;border-radius:999px;font-size:11.5px;font-weight:600;letter-spacing:-0.01em;background:#0a84ff;color:#fff;box-shadow:0 2px 8px rgba(10,132,255,0.40),inset 0 1px 0 rgba(255,255,255,0.28)}
 .toggle-btn:hover{background:#2494ff;color:#fff}
 .toggle-btn[data-running="true"]{background:rgba(255,69,58,0.18);color:#ff6961;box-shadow:inset 0 0 0 1px rgba(255,69,58,0.38)}
 .toggle-btn[data-running="true"]:hover{background:rgba(255,69,58,0.28);color:#ff7b74}
 .toggle-btn[data-running="true"] .icon-play{display:none}
 .toggle-btn:not([data-running="true"]) .icon-stop{display:none}
+#rebuild-btn.spinning{color:#ffd60a;background:rgba(255,214,10,0.12)}
+#rebuild-btn.spinning svg{animation:apple-spin .85s linear infinite}
 .dock-sep{width:1px;height:16px;background:rgba(255,255,255,0.12);margin:0 3px;flex:none}
 .appearance-pill{display:inline-flex;align-items:center;padding:2px;border-radius:999px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.08);gap:2px}
 .seg-btn{width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;color:rgba(245,245,247,0.70);transition:background .14s ease,color .14s ease,box-shadow .14s ease,transform .08s ease}
@@ -106,10 +110,12 @@ button:focus-visible{box-shadow:0 0 0 2px #0a84ff}
 .meta:empty{display:none}
 footer{padding:4px 14px;border-top:1px solid rgba(255,255,255,0.06);background:#111114;color:#6e6e73;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
 [hidden]{display:none!important}
-</style></head><body><header class="titlebar"><div class="device-heading"><span class="sim-glyph" aria-hidden="true"></span><strong id="device-name">iPhone Simulator</strong><span id="device-res" class="device-res"></span></div><span id="preview-status" class="status" data-state="stopped" role="status" aria-live="polite">Idle</span></header><div id="preview-error" class="error-banner" role="alert" hidden></div><main class="stage"><div id="preview-bezel" class="bezel"><span class="hw-btn hw-action" aria-hidden="true"></span><span class="hw-btn hw-vol-up" aria-hidden="true"></span><span class="hw-btn hw-vol-dn" aria-hidden="true"></span><button type="button" class="hw-btn hw-side" data-cmd="button-lock" aria-label="Side Lock Button" title="Side Button (Lock / Wake)"></button><div class="bezel-inner"><div id="preview-screen" class="screen"><img id="preview-img" draggable="false" alt="Live iOS Simulator preview" hidden><div id="preview-placeholder" class="placeholder"><span class="placeholder-pill" aria-hidden="true"></span><strong>SwiftUI &amp; UIKit Simulator</strong><span>Press Play to stream live frames, or edit any Swift file for instant hot reload.</span></div><div class="screen-glare" aria-hidden="true"></div><div id="touch-dot" class="touch-dot" hidden></div></div></div></div><div class="apple-dock" role="toolbar" aria-label="Simulator Controls"><button id="toggle-btn" class="icon-btn toggle-btn primary" type="button" data-running="false" aria-label="Start Preview" title="Start Live Preview"><svg class="icon-play" width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.1a.75.75 0 0 1 1.15-.63l7.35 4.9a.75.75 0 0 1 0 1.26l-7.35 4.9A.75.75 0 0 1 4.5 12.9V3.1z"></path></svg><svg class="icon-stop" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2"></rect></svg></button><button type="button" class="icon-btn" data-cmd="rebuild" aria-label="Rebuild" title="Clean Rebuild &amp; Relaunch"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 7.2a5.2 5.2 0 1 1-1.35-3.4"></path><path d="M13.5 2.4v2.6h-2.6"></path></svg></button><span class="dock-sep" aria-hidden="true"></span><button type="button" class="icon-btn" data-cmd="rotate-left" aria-label="Rotate Left" title="Rotate Left"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 5.4A5 5 0 1 1 3.1 9"></path><path d="M3.5 2.7v2.8h2.8"></path><rect x="6.2" y="6.3" width="3.8" height="5" rx="1"></rect></svg></button><button type="button" class="icon-btn" data-cmd="rotate-right" aria-label="Rotate Right" title="Rotate Right"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.8 5.4A5 5 0 1 0 12.9 9"></path><path d="M12.5 2.7v2.8H9.7"></path><rect x="6" y="6.3" width="3.8" height="5" rx="1"></rect></svg></button><button type="button" class="icon-btn" data-cmd="button-home" aria-label="Home" title="Home"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.4 8 2.8l5.5 4.6"></path><path d="M4.1 6.4V13a.8.8 0 0 0 .8.8h6.2a.8.8 0 0 0 .8-.8V6.4"></path></svg></button><button type="button" class="icon-btn" data-cmd="button-lock" aria-label="Lock" title="Lock / Side Button"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.6"></rect><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9"></path></svg></button><button type="button" class="icon-btn" data-cmd="snapshot" aria-label="Snapshot" title="Capture PNG Snapshot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 5.8a1.4 1.4 0 0 1 1.4-1.4h1.3l.9-1.3h4l.9 1.3h1.3a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.8z"></path><circle cx="8" cy="8.7" r="2.1"></circle></svg></button><span class="dock-sep" aria-hidden="true"></span><div class="appearance-pill" role="group" aria-label="Appearance"><button id="light-btn" type="button" class="seg-btn" data-cmd="appearance-light" aria-label="Light Mode" title="Light Appearance"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2.7"></circle><path d="M8 2.1v1.3M8 12.6v1.3M2.1 8h1.3M12.6 8h1.3M3.8 3.8l.9.9M11.3 11.3l.9.9M12.2 3.8l-.9.9M4.7 11.3l-.9.9"></path></svg></button><button id="dark-btn" type="button" class="seg-btn" data-cmd="appearance-dark" aria-label="Dark Mode" title="Dark Appearance"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.8 9.8A4.9 4.9 0 0 1 6.2 3.2a5.2 5.2 0 1 0 6.6 6.6z"></path></svg></button></div><button type="button" class="icon-btn" data-cmd="launchWayland" aria-label="Wayland Window" title="Open Native Wayland Simulator"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.3" y="3.2" width="11.4" height="9.6" rx="1.8"></rect><path d="M2.3 6.1h11.4"></path><path d="M6.8 8.3h3.2v3.2"></path><path d="M10 8.3 6.7 11.6"></path></svg></button></div><div id="preview-meta" class="meta"></div></main><footer id="preview-dir">${escapeHtml(projectDir)}</footer><script nonce="${nonce}">
+</style></head><body><header class="titlebar"><div class="device-heading"><span class="sim-glyph" aria-hidden="true"></span><strong id="device-name">iPhone Simulator</strong><span id="device-res" class="device-res"></span></div><span id="preview-status" class="status" data-state="stopped" role="status" aria-live="polite">Idle</span></header><div id="preview-error" class="error-banner" role="alert" hidden></div><main class="stage"><div id="preview-bezel" class="bezel"><span class="hw-btn hw-action" aria-hidden="true"></span><span class="hw-btn hw-vol-up" aria-hidden="true"></span><span class="hw-btn hw-vol-dn" aria-hidden="true"></span><button type="button" class="hw-btn hw-side" data-cmd="button-lock" aria-label="Side Lock Button" title="Side Button (Lock / Wake)"></button><div class="bezel-inner"><div id="preview-screen" class="screen"><img id="preview-img" draggable="false" alt="Live iOS Simulator preview" hidden><div id="preview-placeholder" class="placeholder"><span class="placeholder-pill" aria-hidden="true"></span><strong>SwiftUI &amp; UIKit Simulator</strong><span>Press Play to stream live frames, or edit any Swift file for instant hot reload.</span></div><div class="screen-glare" aria-hidden="true"></div><div id="touch-dot" class="touch-dot" hidden></div></div></div></div><div class="apple-dock" role="toolbar" aria-label="Simulator Controls"><button id="toggle-btn" class="icon-btn toggle-btn primary" type="button" data-running="false" aria-label="Start Preview" title="Start Live Preview"><svg class="icon-play" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.1a.75.75 0 0 1 1.15-.63l7.35 4.9a.75.75 0 0 1 0 1.26l-7.35 4.9A.75.75 0 0 1 4.5 12.9V3.1z"></path></svg><svg class="icon-stop" width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2"></rect></svg><span id="toggle-label">Start</span></button><button id="rebuild-btn" type="button" class="icon-btn" data-cmd="rebuild" aria-label="Rebuild" title="Clean Rebuild &amp; Relaunch"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 7.2a5.2 5.2 0 1 1-1.35-3.4"></path><path d="M13.5 2.4v2.6h-2.6"></path></svg></button><span class="dock-sep" aria-hidden="true"></span><button type="button" class="icon-btn" data-cmd="rotate-left" aria-label="Rotate Left" title="Rotate Left (Ctrl/Cmd + Left)"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 5.4A5 5 0 1 1 3.1 9"></path><path d="M3.5 2.7v2.8h2.8"></path><rect x="6.2" y="6.3" width="3.8" height="5" rx="1"></rect></svg></button><button type="button" class="icon-btn" data-cmd="rotate-right" aria-label="Rotate Right" title="Rotate Right (Ctrl/Cmd + Right)"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.8 5.4A5 5 0 1 0 12.9 9"></path><path d="M12.5 2.7v2.8H9.7"></path><rect x="6" y="6.3" width="3.8" height="5" rx="1"></rect></svg></button><button type="button" class="icon-btn" data-cmd="button-home" aria-label="Home" title="Home"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.4 8 2.8l5.5 4.6"></path><path d="M4.1 6.4V13a.8.8 0 0 0 .8.8h6.2a.8.8 0 0 0 .8-.8V6.4"></path></svg></button><button type="button" class="icon-btn" data-cmd="button-lock" aria-label="Lock" title="Lock / Side Button"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.6"></rect><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9"></path></svg></button><button type="button" class="icon-btn" data-cmd="snapshot" aria-label="Snapshot" title="Capture PNG Snapshot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 5.8a1.4 1.4 0 0 1 1.4-1.4h1.3l.9-1.3h4l.9 1.3h1.3a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V5.8z"></path><circle cx="8" cy="8.7" r="2.1"></circle></svg></button><span class="dock-sep" aria-hidden="true"></span><div class="appearance-pill" role="group" aria-label="Appearance"><button id="light-btn" type="button" class="seg-btn" data-cmd="appearance-light" aria-label="Light Mode" title="Light Appearance"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2.7"></circle><path d="M8 2.1v1.3M8 12.6v1.3M2.1 8h1.3M12.6 8h1.3M3.8 3.8l.9.9M11.3 11.3l.9.9M12.2 3.8l-.9.9M4.7 11.3l-.9.9"></path></svg></button><button id="dark-btn" type="button" class="seg-btn" data-cmd="appearance-dark" aria-label="Dark Mode" title="Dark Appearance"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.8 9.8A4.9 4.9 0 0 1 6.2 3.2a5.2 5.2 0 1 0 6.6 6.6z"></path></svg></button></div><button type="button" class="icon-btn" data-cmd="launchWayland" aria-label="Wayland Window" title="Open Native Wayland Simulator"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.3" y="3.2" width="11.4" height="9.6" rx="1.8"></rect><path d="M2.3 6.1h11.4"></path><path d="M6.8 8.3h3.2v3.2"></path><path d="M10 8.3 6.7 11.6"></path></svg></button></div><div id="preview-meta" class="meta"></div></main><footer id="preview-dir">${escapeHtml(projectDir)}</footer><script nonce="${nonce}">
 'use strict';
 const vscode = acquireVsCodeApi();
 const toggleBtn = document.getElementById('toggle-btn');
+const toggleLabelEl = document.getElementById('toggle-label');
+const rebuildBtn = document.getElementById('rebuild-btn');
 const statusEl = document.getElementById('preview-status');
 const errEl = document.getElementById('preview-error');
 const imgEl = document.getElementById('preview-img');
@@ -152,11 +158,19 @@ function showTouchDot(nx, ny, visible) {
 function setRunning(running) {
   isRunning = Boolean(running);
   if (toggleBtn.dataset) toggleBtn.dataset.running = isRunning ? 'true' : 'false';
+  if (toggleLabelEl) toggleLabelEl.textContent = isRunning ? 'Stop' : 'Start';
   if (typeof toggleBtn.setAttribute === 'function') {
     toggleBtn.setAttribute('aria-label', isRunning ? 'Stop Preview' : 'Start Preview');
     toggleBtn.setAttribute('title', isRunning ? 'Stop Live Preview' : 'Start Live Preview');
   }
   toggleBtn.classList.toggle('primary', !isRunning);
+}
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('keydown', e => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault?.(); vscode.postMessage({ type: 'rotate-left' }); }
+    else if (e.key === 'ArrowRight') { e.preventDefault?.(); vscode.postMessage({ type: 'rotate-right' }); }
+  });
 }
 toggleBtn.addEventListener('click', () => {
   vscode.postMessage({ type: isRunning ? 'stop' : 'start' });
@@ -215,6 +229,7 @@ window.addEventListener('message', event => {
     if (!msg.running && statusEl.dataset.state !== 'error') {
       statusEl.dataset.state = 'stopped';
       statusEl.textContent = 'Stopped';
+      rebuildBtn?.classList?.toggle?.('spinning', false);
     }
     return;
   }
@@ -222,6 +237,7 @@ window.addEventListener('message', event => {
     statusEl.dataset.state = String(msg.state || 'watching');
     statusEl.textContent = String(msg.text || '');
     if (msg.state !== 'error') errEl.hidden = true;
+    rebuildBtn?.classList?.toggle?.('spinning', msg.state === 'building');
     if (msg.state === 'building' && !imgEl.hidden) imgEl.classList.add('stale');
     return;
   }
@@ -248,6 +264,7 @@ window.addEventListener('message', event => {
     errEl.textContent = '';
     statusEl.dataset.state = 'watching';
     statusEl.textContent = String(msg.text || 'Live');
+    rebuildBtn?.classList?.toggle?.('spinning', false);
     const changed = Array.isArray(msg.changed) ? msg.changed.filter(x => x && x !== 'initial') : [];
     metaEl.textContent = msg.metaText !== undefined ? String(msg.metaText) : (changed.length ? 'Updated from: ' + changed.join(', ') : '');
     return;
@@ -257,6 +274,7 @@ window.addEventListener('message', event => {
     errEl.hidden = false;
     statusEl.dataset.state = 'error';
     statusEl.textContent = 'Build failed';
+    rebuildBtn?.classList?.toggle?.('spinning', false);
     if (!imgEl.hidden) imgEl.classList.add('stale');
   }
 });
