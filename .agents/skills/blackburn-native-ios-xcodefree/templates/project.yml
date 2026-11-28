@@ -1,0 +1,38 @@
+name: MyApp
+options:
+  minimumXcodeGenVersion: "2.0.0"
+configs:
+  Debug: debug
+  Release: release
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
+targets:
+  MyApp:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - path: Resources
+        excludes:
+          - Info.plist
+          - App.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: MyApp
+    scheme:
+      testTargets:
+        - MyAppTests
+  MyAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.myapp.tests
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ""
+        CODE_SIGN_ENTITLEMENTS: ""
+    dependencies:
+      - target: MyApp

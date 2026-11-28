@@ -7,8 +7,7 @@ import (
 )
 
 // IDE configuration and F5 preflight are dispatched through the shared App.
-// Lifecycle and mutation verbs share the operation lock. The simulator streamer
-// observes its device lease without holding that lock while clients are attached.
+// Lifecycle and mutation verbs share the operation lock.
 func main() {
 	root := os.Getenv("BLACKBURN_ROOT")
 	if root == "" {

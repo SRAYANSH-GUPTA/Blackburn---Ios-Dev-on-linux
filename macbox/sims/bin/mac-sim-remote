@@ -53,6 +53,8 @@ case "$cmd" in
   setup)
     need_ad
     echo "agent-device $("$AD" --version 2>/dev/null | tail -1) in $LIB" ;;
+  bootid)
+    sysctl -n kern.boottime 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' ;;
   state)
     xcrun simctl list devices -j | /usr/bin/python3 -c '
 import json, sys
@@ -68,7 +70,8 @@ for devs in json.load(sys.stdin)["devices"].values():
     booted "$u" || xcrun simctl boot "$u" 2>&1 | grep -v "current state: Booted" >&2
     xcrun simctl bootstatus "$u" -b >/dev/null 2>&1 || die "simulator $u did not finish booting" ;;
   shutdown)
-    xcrun simctl shutdown "$1" 2>/dev/null || true ;;
+    xcrun simctl shutdown "$1" 2>/dev/null || true
+    ! booted "$1" || die "simulator $1 is still booted" ;;
   ad)
     u="$1" s="$2"; shift 2
     need_ad
@@ -139,10 +142,10 @@ import json, sys; v = json.load(sys.stdin)['sdkVersions'].get('$sdk.0.0') or {};
     # 2. The native project: generated again when the app config or dependencies change.
     if [ "$rn" = source ]; then export RCT_USE_PREBUILT_RNCORE=0 RCT_USE_RN_DEP=0; fi
     cfg=$( (cat "$app"/app.json "$app"/app.config.* "$app/package.json" 2>/dev/null; echo "$rn") | shasum | cut -c1-40)
-    if [ "$kind" = bare ]; then
+    if [ "$kind" = bare ] || [ "$kind" = bare-rn ]; then
       if [ ! -d "$app/ios/Pods" ] || [ "$sum$rn" != "$(cat "$state/pods.sum" 2>/dev/null)" ]; then
         echo "== pod install"
-        ( cd "$app/ios" && pod install ) || die "pod install failed"
+        ( cd "$app/ios" && LANG=en_US.UTF-8 pod install ) || die "pod install failed"
         echo "$sum$rn" > "$state/pods.sum"
       fi
     elif [ ! -d "$app/ios" ] || [ "$cfg" != "$(cat "$state/prebuild.sum" 2>/dev/null)" ]; then
@@ -150,21 +153,28 @@ import json, sys; v = json.load(sys.stdin)['sdkVersions'].get('$sdk.0.0') or {};
       npx expo prebuild -p ios --clean || die "expo prebuild failed"
       echo "$cfg" > "$state/prebuild.sum"
     fi
-    ws=$(ls -d "$app"/ios/*.xcworkspace 2>/dev/null | head -1)
-    [ -n "$ws" ] || die "no Xcode workspace in $app/ios (did pod install run?)"
-    scheme=$(basename "$ws" .xcworkspace)
+    ws=$(find "$app/ios" -maxdepth 1 -name '*.xcworkspace' ! -name 'Pods.xcworkspace' | sort | head -1)
+    if [ -n "$ws" ]; then
+      native=(-workspace "$ws")
+      scheme=$(basename "$ws" .xcworkspace)
+    else
+      proj=$(find "$app/ios" -maxdepth 1 -name '*.xcodeproj' ! -name 'Pods.xcodeproj' | sort | head -1)
+      [ -n "$proj" ] || die "no Xcode project in $app/ios (did pod install run?)"
+      native=(-project "$proj")
+      scheme=$(basename "$proj" .xcodeproj)
+    fi
     # 3. Compile for this Intel simulator only.
     echo "== xcodebuild $scheme ($conf)"
     dd="$state/DerivedData"
-    xcodebuild -workspace "$ws" -scheme "$scheme" -configuration "$conf" -sdk iphonesimulator \
-      -destination "id=$u" -derivedDataPath "$dd" ONLY_ACTIVE_ARCH=YES RCT_METRO_PORT="$port" build \
+    xcodebuild "${native[@]}" -scheme "$scheme" -configuration "$conf" -sdk iphonesimulator \
+      -destination "id=$u" -derivedDataPath "$dd" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO RCT_METRO_PORT="$port" build \
       > "$state/xcodebuild.log" 2>&1 || { grep -E "error:|BUILD FAILED" "$state/xcodebuild.log" | tail -25 >&2; die "xcodebuild failed (log on the Mac: $state/xcodebuild.log)"; }
     built=$(ls -d "$dd/Build/Products/$conf-iphonesimulator/"*.app 2>/dev/null | grep -v -- '-Runner.app' | head -1)
     [ -n "$built" ] || die "the build made no .app"
     id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$built/Info.plist")
     xcrun simctl install "$u" "$built" || die "install failed"
     # A Debug build loads its JavaScript from Metro on the host, at localhost:<port> through the tunnel.
-    [ "$conf" = Debug ] && xcrun simctl spawn "$u" defaults write "$id" RCT_jsLocation "localhost:$port"
+    [ "$conf" = Debug ] && xcrun simctl spawn "$u" defaults write "$id" RCT_jsLocation "127.0.0.1:$port"
     echo "BUNDLE_ID=$id" ;;
   idleinfo)
     # Viewers of a simulator, counted per UDID:

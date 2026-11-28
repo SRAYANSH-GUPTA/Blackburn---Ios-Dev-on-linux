@@ -1,134 +1,128 @@
 package cli
 
 import (
-	"blackburn/internal/stream"
-	"bytes"
 	"context"
-	"errors"
+	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
-	"strconv"
+	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
+
+	"blackburn/internal/nativedx"
+	"blackburn/internal/xcodefree"
 )
 
-func (a *App) simInteractive(s *Session, args []string) error {
-	op := args[0]
-	args = args[1:]
-	port, fps, scale := 6082, 30, 1.0
-	var input stream.Input
-	if op == "stream" {
-		f, err := parse("sim stream", args, func(f *flag.FlagSet) {
-			f.IntVar(&port, "port", 6082, "loopback port")
-			f.IntVar(&fps, "fps", 30, "capture rate limit")
-			f.Float64Var(&scale, "scale", 1, "backing pixels per logical point")
-		})
-		if err != nil {
-			return err
-		}
-		if f.NArg() != 0 || port < 1 || port > 65535 || fps < 1 || fps > 60 || !(scale == 1 || scale == 2 || scale == 3) {
-			return fail("INVALID_ARGUMENT", "stream requires port 1–65535, fps 1–60, scale 1|2|3", 2)
-		}
-	} else {
-		input.Type = op
-		if op == "touch" {
-			if len(args) != 2 {
-				return fail("INVALID_ARGUMENT", "usage: sim touch X Y (logical points)", 2)
-			}
-			var err error
-			input.X, err = strconv.ParseFloat(args[0], 64)
-			if err != nil {
-				return fail("INVALID_ARGUMENT", "invalid x coordinate", 2)
-			}
-			input.Y, err = strconv.ParseFloat(args[1], 64)
-			if err != nil {
-				return fail("INVALID_ARGUMENT", "invalid y coordinate", 2)
-			}
-		} else {
-			if len(args) != 1 {
-				return fail("INVALID_ARGUMENT", "usage: sim "+op+" VALUE", 2)
-			}
-			switch op {
-			case "tap":
-				input.Target = args[0]
-			case "key":
-				input.Key = args[0]
-			case "text":
-				input.Text = args[0]
-			}
-		}
-		if err := input.Validate(); err != nil {
-			return fail("INVALID_ARGUMENT", err.Error(), 2)
-		}
-	}
-	if s.Endpoint.Provider == "direct-ios" {
-		return fail("CAPABILITY_UNSUPPORTED", "direct iOS provider unavailable", 3)
-	}
-	if s.Device == "" {
-		return fail("SIMULATOR_REQUIRED", "no leased simulator; run blackburn sim up first", 3)
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	// Recheck the persisted lease before every guest action. A stopped/replaced
-	// session must never continue receiving capture or input for the previous UDID.
-	check := func() error {
-		current, err := a.session()
-		if err != nil {
-			return err
-		}
-		if current.Device != s.Device || current.Endpoint.SSH != s.Endpoint.SSH || current.Stage == "STOPPED" {
-			return errors.New("simulator lease lost; restart sim stream")
-		}
-		return nil
-	}
-	bridge := &stream.GuestBridge{Device: s.Device, Scale: scale, Helper: a.env("BLACKBURN_FRAME_HELPER", "")}
-	bridge.Command = func(ctx context.Context, command string) ([]byte, error) {
-		if err := check(); err != nil {
-			return nil, err
-		}
-		// Unlike the control runner, never merge stderr into a binary PNG frame.
-		cmd := exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", s.Endpoint.SSH, command)
-		cmd.Env = a.Env
-		var diagnostic bytes.Buffer
-		cmd.Stderr = &diagnostic
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("guest capture: %w: %s", err, strings.TrimSpace(diagnostic.String()))
-		}
-		return out, nil
-	}
-	bridge.Agent = func(ctx context.Context, args ...string) error {
-		if err := check(); err != nil {
-			return err
-		}
-		_, err := a.macsimContext(ctx, s, append([]string{"ad"}, args...)...)
-		return err
-	}
-	if op != "stream" {
-		inputCtx, stop := context.WithTimeout(ctx, a.Timeout)
-		defer stop()
-		return bridge.Input(inputCtx, input)
-	}
-	server, err := stream.NewServer(bridge, fps)
+func (a *App) simStream(s *Session, args []string) error {
+	var udid string
+	dir := ""
+	fps, width, quality := 24, 420, 75
+	dry, asJSON := false, false
+	f, err := pipelineParse("sim stream", args, func(f *flag.FlagSet) {
+		f.StringVar(&dir, "dir", "", "project")
+		f.StringVar(&udid, "udid", "", "simulator")
+		f.IntVar(&fps, "fps", fps, "frames per second (1..30)")
+		f.IntVar(&width, "max-width", width, "maximum width (160..1200)")
+		f.IntVar(&quality, "quality", quality, "JPEG quality (30..95)")
+		f.BoolVar(&dry, "dry-run", false, "plan only")
+		f.BoolVar(&asJSON, "json", false, "JSON plan output")
+	})
 	if err != nil {
 		return err
 	}
-	// Fail early when the device or screenshot backend is unavailable.
-	probeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-	_, err = bridge.Capture(probeCtx)
-	stop()
+	if f.NArg() != 0 || fps < 1 || fps > 30 || width < 160 || width > 1200 || quality < 30 || quality > 95 {
+		return fail("INVALID_ARGUMENT", "invalid stream arguments", 2)
+	}
+	ep := s.Endpoint
+	if ep.Provider == "direct-ios" {
+		return fail("CAPABILITY_UNSUPPORTED", "stream requires a macOS endpoint", 3)
+	}
+	udid, err = a.pipelineUDIDFor(ep, udid, dir)
+	if err != nil {
+		if !dry {
+			return err
+		}
+		udid = "booted"
+	}
+	options := fmt.Sprintf(" --udid %s --fps %d --max-width %d --quality %d", quote(udid), fps, width, quality)
+	assetsPath := ".blackburn/hotreload/" + nativedx.AssetsVersion()
+	command := `exec "$HOME/` + assetsPath + `/blackburn-sim-stream"` + options
+	if dry {
+		return a.pipelineResult(map[string]any{"schema_version": 1, "dry_run": true, "udid": udid, "fps": fps, "max_width": width, "quality": quality, "command": command}, nil, asJSON)
+	}
+	releaseHolder := a.registerSimHolder(s, udid)
+	defer releaseHolder()
+	// A private directory prevents socket collisions and cross-user ControlMaster reuse.
+	temp, err := os.MkdirTemp("", "blackburn-stream-")
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	defer os.RemoveAll(temp)
+	control := filepath.Join(temp, "ssh.sock")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	remote := func(command string) (string, error) {
+		argv := xcodefree.SSHArgs(ep, control, command)
+		if len(argv) == 0 {
+			return "", fail("INVALID_ARGUMENT", "invalid SSH endpoint", 2)
+		}
+		setup, cancel := context.WithTimeout(ctx, a.longTimeout())
+		defer cancel()
+		return a.Run(setup, argv, a.Env)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = a.Run(cleanup, []string{"ssh", "-o", "BatchMode=yes", "-S", control, "-O", "exit", "--", ep.SSH}, a.Env)
+	}()
+	home, err := remote(`printf '%s' "$HOME"`)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.Out, "Experimental simulator viewer: http://127.0.0.1:%d/ (PNG capture, up to %d FPS; scale %.0fx)\n", port, fps, scale)
-	return server.Serve(ctx, listener)
+	home = strings.TrimSpace(home)
+	if !filepath.IsAbs(home) || strings.ContainsAny(home, "\r\n\x00") {
+		return fmt.Errorf("invalid guest HOME")
+	}
+	assetsDir := filepath.ToSlash(filepath.Join(home, assetsPath))
+	assets := nativedx.EmbeddedAssets()
+	names := make([]string, 0, len(assets))
+	for name := range assets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	sync := "mkdir -p " + quote(assetsDir)
+	for _, name := range names {
+		sync += " && printf '%s' " + quote(base64.StdEncoding.EncodeToString(assets[name])) + " | /usr/bin/base64 -D > " + quote(assetsDir+"/"+name)
+	}
+	if _, err = remote(sync); err != nil {
+		return err
+	}
+	binary := assetsDir + "/blackburn-sim-stream"
+	out, err := remote("python3 " + quote(assetsDir+"/blackburn-hotreload.py") + " ensure-streamer --src-dir " + quote(assetsDir) + " --out " + quote(binary))
+	if err != nil {
+		return err
+	}
+	var result struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err = json.Unmarshal([]byte(out), &result); err != nil {
+		return fmt.Errorf("invalid streamer response: %w", err)
+	}
+	if !result.OK {
+		return fmt.Errorf("compile simulator streamer: %s", result.Error)
+	}
+	argv := xcodefree.SSHArgs(ep, control, "exec "+quote(binary)+options)
+	if len(argv) == 0 {
+		return fail("INVALID_ARGUMENT", "invalid SSH endpoint", 2)
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = a.Env, a.In, a.Out, a.Err
+	return cmd.Run()
 }

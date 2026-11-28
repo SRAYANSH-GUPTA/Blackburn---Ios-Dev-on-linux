@@ -1,0 +1,213 @@
+{
+  "name": "blackburn-ios",
+  "displayName": "Blackburn iOS (Xcode Workspace)",
+  "description": "Native Wayland iOS development, Apple signing and Xcode workspace tools for Blackburn.",
+  "version": "0.1.0",
+  "publisher": "blackburn",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other",
+    "Debuggers"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onCommand:blackburn.openWorkspace"
+  ],
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --test test/*.test.mjs",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.8.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Blackburn executes project tools and can change signing and simulator state."
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "blackburn.openWorkspace",
+        "title": "Open Xcode Workspace",
+        "category": "Blackburn iOS",
+        "icon": "$(window)"
+      },
+      {
+        "command": "blackburn.launchWaylandSimulator",
+        "title": "Launch Native Wayland Simulator",
+        "category": "Blackburn iOS",
+        "icon": "$(play)"
+      },
+      {
+        "command": "blackburn.openSimulator",
+        "title": "Open Simulator.app",
+        "category": "Blackburn iOS",
+        "icon": "$(device-mobile)"
+      },
+      {
+        "command": "blackburn.startHeadless",
+        "title": "Start Headless macOS VM",
+        "category": "Blackburn iOS",
+        "icon": "$(server)"
+      },
+      {
+        "command": "blackburn.stopVm",
+        "title": "Stop macOS VM",
+        "category": "Blackburn iOS",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "blackburn.buildAndRun",
+        "title": "Build & Run on Simulator",
+        "category": "Blackburn iOS",
+        "icon": "$(play)"
+      },
+      {
+        "command": "blackburn.runTests",
+        "title": "Run XCTest / XCUITest",
+        "category": "Blackburn iOS",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "blackburn.generateIdeConfig",
+        "title": "Generate VS Code Launch/Tasks & buildServer.json",
+        "category": "Blackburn iOS",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "blackburn.openSection",
+        "title": "Open Xcode Workspace Section",
+        "category": "Blackburn iOS",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "blackburn.startLivePreview",
+        "title": "Start Live UI Preview",
+        "category": "Blackburn iOS",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "blackburn.stopLivePreview",
+        "title": "Stop Live UI Preview",
+        "category": "Blackburn iOS",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "blackburn.refresh",
+        "title": "Refresh All Views",
+        "category": "Blackburn iOS",
+        "icon": "$(refresh)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "blackburn-ios",
+          "title": "Blackburn iOS",
+          "icon": "media/blackburn-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "blackburn-ios": [
+        {
+          "id": "blackburn.projectView",
+          "name": "Project & Targets"
+        },
+        {
+          "id": "blackburn.simulatorView",
+          "name": "Simulator & Wayland"
+        },
+        {
+          "id": "blackburn.signingView",
+          "name": "Apple Signing & Release"
+        },
+        {
+          "id": "blackburn.toolchainView",
+          "name": "Toolchain & Diagnostics"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "blackburn.openWorkspace",
+          "when": "view =~ /^blackburn\\./",
+          "group": "navigation@1"
+        },
+        {
+          "command": "blackburn.refresh",
+          "when": "view =~ /^blackburn\\./",
+          "group": "navigation@9"
+        },
+        {
+          "command": "blackburn.launchWaylandSimulator",
+          "when": "view == blackburn.simulatorView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "blackburn.startLivePreview",
+          "when": "view == blackburn.simulatorView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "blackburn.buildAndRun",
+          "when": "view == blackburn.projectView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "blackburn.runTests",
+          "when": "view == blackburn.projectView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "blackburn.startLivePreview",
+          "when": "view == blackburn.projectView",
+          "group": "navigation@4"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "blackburn.startLivePreview",
+          "when": "resourceExtname == .swift",
+          "group": "navigation@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "blackburn.openSection",
+          "when": "view =~ /^blackburn\\./ && viewItem == blackburn.section",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Blackburn iOS",
+      "properties": {
+        "blackburn.binaryPath": {
+          "type": "string",
+          "default": "blackburn",
+          "description": "Path to the Blackburn CLI binary.",
+          "scope": "machine"
+        },
+        "blackburn.defaultMode": {
+          "type": "string",
+          "enum": [
+            "local",
+            "headless"
+          ],
+          "default": "local",
+          "description": "Native Wayland or headless mode for build and IDE workflows."
+        }
+      }
+    }
+  }
+}

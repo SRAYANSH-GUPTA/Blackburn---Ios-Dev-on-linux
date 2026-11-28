@@ -9,8 +9,11 @@
 iOS development traditionally mandates physical Apple hardware: macOS workstations for Xcode and physical iPhones for testing. **Blackburn** solves this constraint on **Intel and AMD `x86_64` Linux laptops** (Intel Core Ultra / Meteor Lake / Arrow Lake / Iris Xe, and AMD Ryzen 6000/7000/8000/AI 300 with Radeon 680M/780M/890M):
 
 - **No physical iPhone needed**: Runs authentic Apple iOS Simulator runtimes (`x86_64-apple-ios-simulator`) locally with Intel Arc (`anv`) or AMD Radeon (`radv` + `/dev/udmabuf`) hardware graphics acceleration (60–96 FPS).
-- **No macOS workstation required for daily coding**: Write, build, and debug your Flutter or native apps directly in Linux VS Code with full F5 one-click execution, Dart DevTools, and stateful hot reload.
-- **Multiple Operational Modes**: Switch seamlessly between a high-FPS native Wayland window (`studio`), an in-browser desktop stream (`stream`), a headless low-RAM simulator streamer (`headless`), or remote Mac compilation (`hybrid`).
+- **Multi-Framework, Zero Xcode GUI**: Build, simulate, test, and debug **Flutter**, **React Native / Expo** (Managed & Bare via Metro SSH reverse-tunnels), and **Native SwiftUI / UIKit** apps directly from Linux VS Code, the unified `blackburn` CLI, or the **Blackburn VS Code Extension** ([`blackburn-ios`](extensions/blackburn-vscode/), Xcode Workspace). Its controls cover project settings, signing, resources, compliance, diagnostics, and App Store Connect delivery.
+- **Native editor and QA tools**: SourceKit-LSP and LLDB DAP bridges, rebuild-on-change previews, crash symbolication, Instruments traces, simulator permissions/location/appearance controls, and screenshot suites. Generate extension targets, assets, string catalogs, StoreKit configurations, and source-based privacy audits.
+- **Kotlin / Compose Multiplatform**: `blackburn kmp info|build|run` uses Gradle and the iOS host app on the macOS endpoint. Optional `blackburn device` deploys to a paired USB/Wi-Fi iPhone/iPad visible there. CI generation supports native, Flutter, and React Native; KMP CI requires manual configuration.
+- **Headless Signing & App Store Connect Shipping**: Manage Apple keychains, `.p12` identities, provisioning (`match`/`sigh`/automatic), `.ipa` pre-flight Mach-O validation, and TestFlight / App Store Connect uploads (`blackburn deploy`) without opening Xcode Organizer or Keychain Access.
+- **Wayland-first presentation**: Use the Native Wayland Simulator (`blackburn up --mode=local --wait=simulator`) for interactive work, `headless` for CLI automation without a display, or `hybrid` for remote Mac compilation.
 - **One-Command Portability**: Export your configured, tuned macOS + Xcode appliance and restore it on any new Intel or AMD laptop in under 5 minutes with `blackburn appliance export|import`.
 
 ```
@@ -60,13 +63,14 @@ iOS development traditionally mandates physical Apple hardware: macOS workstatio
 
 Blackburn isolates execution from presentation so you only spend RAM on what you need:
 
-| Mode | Guest RAM | Display Transport | Frame Rate | Host RAM Overhead | Best For |
-| :--- | :---: | :--- | :---: | :---: | :--- |
-| **`studio`** | 6144 MiB | Native Wayland (SDL3 / Vulkan) | **60–96 FPS** | ~8 GB total | Daily interactive development, UI animation verification |
-| **`stream`** | 6144 MiB | Browser WebSocket (`:6081`) | ~60 FPS | ~8 GB total | Headless laptops, remote display, zero client dependencies |
-| **`headless`** | 5120 MiB | App-Only Canvas (`:6082`) | ~30–60 FPS | **~4.5 GB total** | Low-RAM laptops (saves ~3.5 GB by closing macOS GUI) |
-| **`hybrid`** | 0 MiB | LAN Mac Stream (`ssh`) | Native | ~200 MB host | Offloading compilation/simulation to an available MacBook Air |
-| **`direct`** | 2048 MiB | Barebones QEMU iOS (experimental) | TBD | ~2.5 GB host | Experimental iOS kernel emulation |
+| Mode | Default guest RAM | Presentation | Best For |
+| --- | ---: | --- | --- |
+| `studio` (`local`) | 8192 MiB | Native Wayland | Interactive development and UI checks |
+| `headless` (`agent`) | 5120 MiB | Offscreen; no viewer | CLI automation and builds |
+| `hybrid` (`remote`) | 0 locally | SSH endpoint; remote display unconfigured | Available remote Mac |
+| `direct` | 2048 MiB | Provider unavailable | Experimental configuration; fails before launch |
+
+Defaults can be resized by onboarding and user configuration. Frame pacing and memory use depend on hardware and workload.
 
 ---
 
@@ -125,17 +129,12 @@ or `hash -r` in bash if the shell cached an old xcross location.
 To boot the macOS VM, prewarm the Intel Arc Metal GPU driver, and open the slim iOS Simulator in **one command**:
 
 ```bash
-# Option A: High-FPS Native Desktop Window (Studio Mode)
-blackburn up --mode=studio --wait=simulator
+# Native Wayland Simulator
+blackburn up --mode=local --wait=simulator
 
-# Option B: In-Browser Desktop Stream on localhost:6081 (Stream Mode)
-blackburn up --mode=stream --wait=simulator
-# Open http://127.0.0.1:6081/ in your browser
-
-# Option C: Low-RAM Headless Canvas Streamer on localhost:6082 (Headless Mode)
+# Headless automation (no interactive viewer)
+# Stop an incompatible running session before changing modes.
 blackburn up --mode=headless --wait=simulator
-blackburn sim stream
-# Open http://127.0.0.1:6082/ in your browser
 ```
 
 > [!TIP]
@@ -144,6 +143,35 @@ blackburn sim stream
 ---
 
 ## 5. VS Code / IDE Integration (1-Click F5 & Hot Reload)
+
+### Xcode Workspace
+
+[Blackburn iOS (Xcode Workspace)](extensions/blackburn-vscode/) (`blackburn-ios`) provides project and release controls inside VS Code. Open the project folder, select the Blackburn iOS activity bar icon, and run **Open Xcode Workspace** (`blackburn.openWorkspace`). Workspace Trust and an installed/configured Blackburn CLI are required.
+
+The four sidebar views are **Project & Targets**, **Simulator & Wayland**, **Apple Signing & Release**, and **Toolchain & Diagnostics**.
+
+The nine Xcode Workspace sections are **General & Build Settings**, **Signing & Capabilities**, **Targets & Resources**, **Swift Packages**, **Compliance & Privacy**, **Simulator & Wayland**, **Diagnostics**, **Organizer & App Store Connect**, and **Toolchain & Ecosystem**.
+
+| Command ID | Command title (Blackburn iOS) |
+| --- | --- |
+| `blackburn.openWorkspace` | Open Xcode Workspace |
+| `blackburn.launchWaylandSimulator` | Launch Native Wayland Simulator |
+| `blackburn.openSimulator` | Open Simulator.app |
+| `blackburn.startHeadless` | Start Headless macOS VM |
+| `blackburn.stopVm` | Stop macOS VM |
+| `blackburn.buildAndRun` | Build & Run on Simulator |
+| `blackburn.runTests` | Run XCTest / XCUITest |
+| `blackburn.generateIdeConfig` | Generate VS Code Launch/Tasks & buildServer.json |
+| `blackburn.openSection` | Open Xcode Workspace Section |
+| `blackburn.refresh` | Refresh All Views |
+
+**Launch Native Wayland Simulator** runs `blackburn up --mode=local --wait=simulator`, selects `blackburn view set native`, and opens Simulator.app with `blackburn sim up`. **Open Simulator.app** uses the same workflow. A usable Wayland session and native presentation support are required; a CLI restart requirement must be resolved explicitly. **Start Headless macOS VM** uses `blackburn up --mode=headless --wait=simulator`; **Stop macOS VM** runs `blackburn down`. Closing the workspace panel leaves the VM running.
+
+**Build & Run on Simulator** prepares the selected mode and invokes `blackburn build --target=simulator`. **Run XCTest / XCUITest** invokes `blackburn test`. IDE generation runs `ide config`, plus `lsp --write-bsp` for native projects. Configure `blackburn.binaryPath` (default `blackburn`) and `blackburn.defaultMode` (`local` or `headless`, default `local`).
+
+The extension calls the CLI directly; use `blackburn project info --dir=DIR --json`, `blackburn project compliance audit --dir=DIR --json`, `blackburn signing status --json`, `blackburn crash list --dir=DIR --json`, and `blackburn toolchain status --json` for structured inspection. Inspect compliance findings and review generated manifests. Signing passwords use masked inputs and child-process environment variables. App Review submission requires an explicit checkbox and native VS Code confirmation identifying the version. Build output appears in the console drawer and Blackburn iOS Output channel. The extension webview contains forms and results; simulator presentation uses native Wayland.
+
+### Flutter F5 & Hot Reload
 
 You can build, debug, and hot-reload Flutter apps with **zero terminal commands**:
 
@@ -205,7 +233,7 @@ blackburn appliance export --output=~/blackburn-golden.appliance.zst
    blackburn appliance import ~/blackburn-golden.appliance.zst
    
    # Launch!
-   blackburn up --mode=studio --wait=simulator
+   blackburn up --mode=local --wait=simulator
    ```
 
 ---
@@ -214,8 +242,8 @@ blackburn appliance export --output=~/blackburn-golden.appliance.zst
 
 ```bash
 # Lifecycle & Modes
-blackburn mode list                           # List available profiles (headless, stream, studio, hybrid, direct)
-blackburn mode set <mode> [--apply]           # Set default profile (or apply immediately)
+blackburn mode list                           # List available profiles (headless, studio/local, hybrid/remote, direct)
+blackburn mode set <mode>                     # Set saved default profile
 blackburn up [--mode=PRESET] [--wait=simulator] # Start VM (optionally wait for simulator boot)
 blackburn down [--timeout=120s]               # Gracefully shut down guest OS
 blackburn status [--json]                     # Report VM state, active lease, memory, viewer, and IP
@@ -224,26 +252,93 @@ blackburn doctor [--mode=PRESET]              # Check KVM, Vulkan ANV/RADV, Dock
 # Simulator Automation
 blackburn sim up                              # Lease and boot a clean slim simulator
 blackburn sim status                          # Show leased device and boot state
-blackburn sim shot [output.png]               # Capture lossless screenshot from simulator display
+blackburn sim shot <output.png>               # Capture lossless screenshot from simulator display
 blackburn sim install <app_path>              # Install .app bundle into leased device
 blackburn sim run <bundle_id>                 # Launch installed app
-blackburn sim stream                          # Launch low-latency app-only canvas streamer on port 6082
-blackburn sim touch <x> <y>                   # Inject touch down/up event
-blackburn sim tap <x> <y>                     # Inject tap event
-blackburn sim key <keysym>                    # Inject key press
+blackburn sim touch <x> <y>                   # Tap logical simulator points
+blackburn sim tap 'label="Save"'                # Tap an agent-device selector
+blackburn sim key <key>                       # home, enter/return, backspace, tab, or one character
 blackburn sim text "hello"                    # Inject text input
 blackburn sim down                            # Shutdown and release the simulator lease
 
 # Viewer Switching (Decoupled Presentation)
-blackburn view list                           # List available viewers (none, browser-desktop, native)
+blackburn view list                           # List available viewers (none, native; aliases studio/local)
 blackburn view get                            # Show currently attached viewer
 blackburn view set <viewer> [--allow-restart] # Switch viewer presentation without data loss
 blackburn view detach                         # Detach UI presentation (keeps QEMU & Simulator alive)
 
 # IDE & Debugging
-blackburn ide config [--dir=DIR]              # Generate VS Code launch.json, tasks.json, settings.json
-blackburn ide f5 [--dir=DIR] [--dry-run]      # Orchestrate preflight readiness and output launch command
-blackburn ide status [--dir=DIR]              # Audit IDE integration health and active debug tunnels
+blackburn ide config [--framework=auto|flutter|react-native|native] [--dir=DIR]
+blackburn ide f5 [--framework=auto|flutter|react-native|native] [--dir=DIR] [--dry-run]
+blackburn ide status [--framework=auto|flutter|react-native|native] [--dir=DIR]
+
+# React Native & Expo Pipelines
+blackburn rn info [--dir=DIR] [--json]          # Detect Expo managed/bare or bare RN project
+blackburn rn prebuild [--dir=DIR] [--clean] [--pods] # Sync & run expo prebuild / pod install
+blackburn rn metro <start|stop|status> [--dir=DIR] [--port=8101] # Metro + SSH reverse tunnel
+blackburn rn build [--dir=DIR] [--configuration=Debug|Release]   # Build iOS .app on guest
+blackburn rn run [--dir=DIR] [--variant=debug|release|expo-go]   # Boot, Metro tunnel & launch
+
+# Xcode-Free Native SwiftUI / UIKit & Unified Runners
+blackburn project init <NAME> [--template=swiftui|uikit]         # Scaffold XcodeGen project
+blackburn project info [--dir=DIR] [--effective]                 # Inspect local or xcodebuild settings
+blackburn project set [--bundle-id=...] [--version=...]          # Update Info.plist & .xcconfig
+blackburn project capability <catalog|list|add|remove> [CAP]     # Toggle Apple capabilities
+blackburn project spm <list|add|remove> [NAME] --url=...         # Manage Swift Package Manager deps
+blackburn project icon <PNG_1024_PATH> [--dir=DIR]               # Validate & flatten 1024x1024 icon
+blackburn build [--dir=DIR] [--framework=auto|flutter|react-native|native]
+blackburn test [--dir=DIR] [--scheme=SCHEME]                     # Run XCTest suite on simulator
+blackburn logs [--dir=DIR] [--bundle-id=ID] [--lines=N]          # Stream simulator logs
+
+# Host & Guest Toolchains
+blackburn toolchain status [--json]                              # Audit host + guest Xcode/SDKs/slices
+blackburn toolchain sync [--tools] [--apple-tools] [--pool]      # Sync tools, gems, xcodegen & pool
+blackburn toolchain select /Applications/Xcode-26.6.app          # Safe xcode-select with arch guard
+blackburn toolchain repair                                       # Repair Metal, DevTools & PATH
+
+# Signing & App Store Connect Deployment
+blackburn signing status [--json]                                # Inspect keychain & profiles
+blackburn signing init-keychain                                  # Create headless build keychain
+blackburn signing import-p12 <P12_PATH>                          # Import signing identity without GUI
+blackburn signing sync [--method=auto|match|sigh]                # Sync provisioning profiles
+blackburn deploy auth <set|status|verify>                        # Configure Team ASC .p8 JWT key
+blackburn deploy archive [--dir=DIR] [--output=./dist]           # Build & export signed device .ipa
+blackburn deploy validate <IPA_PATH> [--offline]                 # Validate Mach-O, icon & altool
+blackburn deploy upload <IPA_PATH> [--track=testflight] [--wait] # Upload & poll TestFlight build
+blackburn deploy release [--dir=DIR] [--bump-build] [--wait]     # Archive + validate + upload
+
+# Simulator Scenarios, Native Debugging & QA
+blackburn sim open --url=myapp://home
+blackburn sim push --bundle-id=com.example.app --file=./push.apns
+blackburn sim ui --appearance=dark --content-size=large
+blackburn sim screenshots --devices=6.9 --screens=home --out=./screenshots
+blackburn lsp --dir=DIR --write-bsp              # Write buildServer.json
+blackburn debug --dir=DIR --launch --bundle-id=com.example.app
+blackburn preview --dir=DIR --once
+blackburn crash list --app=MyApp
+blackburn crash symbolicate --ips=./crash.ips --dsym=/guest/path/MyApp.app.dSYM
+blackburn profile --bundle-id=com.example.app --template=time-profiler --duration=10
+
+# Targets, Resources, Compliance & Release Review
+blackburn project target add --kind=widget --name=TodayWidget --dir=DIR
+blackburn project asset list --dir=DIR
+blackburn project l10n init --dir=DIR --source-lang=en
+blackburn project storekit init --dir=DIR --name=Products
+blackburn project compliance audit --dir=DIR --json
+blackburn project compliance generate-privacy --dir=DIR
+blackburn deploy metadata --app-id=APP_ID --version=1.0 --locale=en-US --description='App description'
+blackburn deploy screenshots --localization-id=LOC_ID --display-type=DISPLAY_TYPE --dir=./screenshots
+blackburn deploy groups --list --app-id=APP_ID
+blackburn deploy submit --app-id=APP_ID --version-id=VERSION_ID
+
+# KMP, Physical Devices & CI
+blackburn kmp info --dir=DIR
+blackburn kmp build --dir=DIR --config=Debug
+blackburn kmp run --dir=DIR --scheme=iosApp
+blackburn device list
+blackburn device install --device=DEVICE_ID --artifact=./SignedApp.ipa
+blackburn device run --device=DEVICE_ID --bundle-id=com.example.app
+blackburn ci init --provider=github-actions --framework=native
 
 # Hardware & Appliance Portability
 blackburn init [--auto]                       # Probe host hardware, P-cores, RAM, and write config
@@ -252,6 +347,33 @@ blackburn appliance import <FILE> [--force]   # Validate and import appliance on
 blackburn config show                         # Show effective TOML configuration
 blackburn config set <key> <value>            # Update config key (e.g. profiles.studio.guest_memory_mib)
 ```
+
+Native `blackburn ide config --framework=native --dir=DIR` also writes
+`buildServer.json` and an LLDB DAP attach configuration with source mapping.
+`preview` rebuilds on changes rather than running an Xcode Preview canvas.
+Compliance findings require inspection of report `OK`; they currently do not
+change the audit command's exit status. Privacy generation replaces the manifest.
+Release metadata creates an ASC version each time; metadata, screenshots, groups,
+and submit have no dry-run. Submit only a reviewed, authorized version.
+See [the full CLI reference](docs/BLACKBURN_CLI.md) for exact flags and API routes.
+
+### AI Agent Skills (`.agents/skills/`)
+
+All 11 specialized skills are installed under `.agents/skills/` (`macbox-ios-development` serves as the master router):
+
+| Skill | When to use | Primary command families (`blackburn …`) |
+| --- | --- | --- |
+| [macbox-ios-development](.agents/skills/macbox-ios-development/SKILL.md) | VM lifecycle, GPU, simulator and Flutter | `up; sim; view; ide` |
+| [blackburn-react-native-ios](.agents/skills/blackburn-react-native-ios/SKILL.md) | Expo/bare RN and Metro tunnels | `rn info/prebuild/metro/build/run` |
+| [blackburn-native-ios-xcodefree](.agents/skills/blackburn-native-ios-xcodefree/SKILL.md) | Native scaffolding and settings | `project; build; test; logs` |
+| [blackburn-toolchain-manager](.agents/skills/blackburn-toolchain-manager/SKILL.md) | Host/guest Xcode, SDKs and runtimes | `toolchain status/sync/select/repair` |
+| [blackburn-appstore-deploy](.agents/skills/blackburn-appstore-deploy/SKILL.md) | Signing, IPA export and upload | `signing; deploy auth/archive/validate/upload/release` |
+| [blackburn-ios-ui-testing-and-qa](.agents/skills/blackburn-ios-ui-testing-and-qa/SKILL.md) | UI scenarios, screenshots and XCTest | `sim ui/privacy/location/screenshots; test` |
+| [blackburn-ios-debugging-and-profiling](.agents/skills/blackburn-ios-debugging-and-profiling/SKILL.md) | Native debugging, crashes and traces | `debug; crash; profile` |
+| [blackburn-swiftui-and-uikit-architecture](.agents/skills/blackburn-swiftui-and-uikit-architecture/SKILL.md) | SwiftUI/UIKit structure and edit/build loop | `project; lsp; preview; build; test` |
+| [blackburn-appstore-review-and-compliance](.agents/skills/blackburn-appstore-review-and-compliance/SKILL.md) | Privacy checks and release preparation | `project compliance/storekit; deploy metadata/screenshots/groups/submit` |
+| [blackburn-ios-extensions-and-capabilities](.agents/skills/blackburn-ios-extensions-and-capabilities/SKILL.md) | Extensions, App Groups, push and links | `project target/capability; sim push/open/container` |
+| [blackburn-kmp-compose-ios](.agents/skills/blackburn-kmp-compose-ios/SKILL.md) | KMP/Compose, optional devices and CI limits | `kmp; device; ci init` |
 
 ---
 
@@ -300,8 +422,8 @@ Check if the local macbox VM already exists at `~/.local/share/macbox/home/.loca
 ### Step 5: Verification & Simulator Launch
 1. Ensure capability flag is set:
    test -f ~/.local/share/macbox/home/.local/share/reims-ctl/qemu/current/blackburn-viewer-capability || echo detach-v1 > ~/.local/share/macbox/home/.local/share/reims-ctl/qemu/current/blackburn-viewer-capability
-2. Boot the environment in Studio (native Wayland) or Stream mode with automatic simulator wait:
-   blackburn up --mode=studio --wait=simulator
+2. Boot the Native Wayland Simulator with automatic simulator wait:
+   blackburn up --mode=local --wait=simulator
 3. Check status:
    blackburn status
    Ensure VM is running (`stage: SIM_READY`) and an explicit UDID is leased.

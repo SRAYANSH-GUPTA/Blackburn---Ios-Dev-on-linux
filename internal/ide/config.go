@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"blackburn/internal/config"
+	"blackburn/internal/nativedx"
 )
 
 const LaunchName = "Blackburn: iOS Simulator (xcross DAP)"
@@ -109,6 +110,188 @@ func Generate(dir string, o Options) error {
 			}
 		}
 		if err := config.Atomic(path, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const RNLaunchName = "Blackburn: React Native iOS Simulator"
+const NativeLaunchName = "Blackburn: Native iOS Simulator"
+const RNRunTask = "Blackburn: React Native Metro & Run"
+const RNBuildTask = "Blackburn: React Native iOS Build"
+const NativeRunTask = "Blackburn: Native iOS Build & Run"
+const NativeTestTask = "Blackburn: Native iOS Test"
+const NativeDebugName = "Blackburn: Native iOS Debug (LLDB)"
+const NativeDebugTask = "Blackburn: Native iOS Debug Ready"
+
+type MultiOptions struct {
+	Framework, Mode, Host, Arch, Root, Scheme, BundleID string
+	GuestWorkspace                                      string
+	MetroPort                                           int
+}
+
+func GenerateProject(dir string, o MultiOptions) error {
+	if o.Framework == "ios" || o.Framework == "ios-native" {
+		o.Framework = "native"
+	}
+	if o.Framework == "flutter" {
+		return Generate(dir, Options{Mode: o.Mode, Host: o.Host, Arch: o.Arch, Root: o.Root})
+	}
+	if o.Framework != "react-native" && o.Framework != "native" {
+		return fmt.Errorf("framework must be flutter, react-native or native")
+	}
+	if o.MetroPort == 0 {
+		o.MetroPort = 8101
+	}
+	if o.MetroPort < 1 || o.MetroPort > 65535 {
+		return fmt.Errorf("invalid Metro port")
+	}
+	root, err := filepath.Abs(o.Root)
+	if err != nil {
+		return err
+	}
+	base := filepath.Join(dir, ".vscode")
+	if st, e := os.Lstat(base); e == nil && (st.Mode()&os.ModeSymlink != 0 || !st.IsDir()) {
+		return fmt.Errorf(".vscode must be a real directory")
+	}
+	names := []string{"launch.json", "tasks.json"}
+	originals := map[string][]byte{}
+	docs := map[string]map[string]any{}
+	outputs := map[string][]byte{}
+	for _, name := range names {
+		path := filepath.Join(base, name)
+		if st, e := os.Lstat(path); e == nil && !st.Mode().IsRegular() {
+			return fmt.Errorf("%s must be a regular file", path)
+		}
+		b, e := os.ReadFile(path)
+		if e != nil && !os.IsNotExist(e) {
+			return e
+		}
+		originals[name] = b
+		doc := map[string]any{}
+		if len(bytes.TrimSpace(b)) > 0 {
+			doc, e = Decode(b)
+			if e != nil {
+				return fmt.Errorf("%s: %w", path, e)
+			}
+		}
+		docs[name] = doc
+	}
+	guest := o.GuestWorkspace
+	bspPath := filepath.Join(dir, "buildServer.json")
+	var bspOld []byte
+	if o.Framework == "native" {
+		if guest == "" {
+			guest, err = nativedx.RemoteWorkspacePath(dir, "")
+			if err != nil {
+				return err
+			}
+		}
+		if st, e := os.Lstat(bspPath); e == nil && !st.Mode().IsRegular() {
+			return fmt.Errorf("%s must be a regular file", bspPath)
+		}
+		bspOld, err = os.ReadFile(bspPath)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if len(bspOld) > 0 {
+			if _, e := Decode(bspOld); e != nil {
+				return fmt.Errorf("%s: %w", bspPath, e)
+			}
+		}
+	}
+	executable := filepath.Join(root, "bin", "blackburn")
+	task := func(label string, args []any) map[string]any {
+		return map[string]any{"label": label, "type": "process", "command": executable, "args": args, "options": map[string]any{"cwd": "${workspaceFolder}"}, "problemMatcher": []any{}}
+	}
+	ready := task(ReadyTask, []any{"ide", "f5", "--framework=" + o.Framework, "--dir=${workspaceFolder}", "--mode=" + o.Mode})
+	launchName, runName, otherName := NativeLaunchName, NativeRunTask, NativeTestTask
+	runArgs := []any{"build", "--framework=native", "--dir=${workspaceFolder}", "--mode=" + o.Mode}
+	otherArgs := []any{"test", "--dir=${workspaceFolder}", "--mode=" + o.Mode}
+	if o.Framework == "react-native" {
+		launchName, runName, otherName = RNLaunchName, RNRunTask, RNBuildTask
+		runArgs = []any{"rn", "run", "--dir=${workspaceFolder}", "--mode=" + o.Mode, fmt.Sprintf("--port=%d", o.MetroPort)}
+		otherArgs = []any{"rn", "build", "--dir=${workspaceFolder}", "--mode=" + o.Mode, fmt.Sprintf("--port=%d", o.MetroPort)}
+	}
+	if o.Scheme != "" {
+		otherArgs = append(otherArgs, "--scheme="+o.Scheme)
+		if o.Framework == "native" {
+			runArgs = append(runArgs, "--scheme="+o.Scheme)
+		}
+	}
+	runTask := task(runName, runArgs)
+	runTask["dependsOn"] = ReadyTask
+	otherTask := task(otherName, otherArgs)
+	otherTask["dependsOn"] = ReadyTask
+	if err = upsert(docs["tasks.json"], "tasks", "label", ready, runTask, otherTask); err != nil {
+		return err
+	}
+	// VS Code's built-in terminal launcher runs the framework CLI without replacing Dart adapters.
+	shellQuote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+	command := shellQuote(executable)
+	for _, arg := range runArgs {
+		command += " " + shellQuote(arg.(string))
+	}
+	launch := map[string]any{"name": launchName, "type": "node-terminal", "request": "launch", "command": command, "cwd": "${workspaceFolder}", "preLaunchTask": ReadyTask}
+	if err = upsert(docs["launch.json"], "configurations", "name", launch); err != nil {
+		return err
+	}
+	if o.Framework == "native" {
+		debugTask := task(NativeDebugTask, []any{"ide", "f5", "--framework=native", "--dir=${workspaceFolder}", "--mode=" + o.Mode})
+		if err = upsert(docs["tasks.json"], "tasks", "label", debugTask); err != nil {
+			return err
+		}
+		debug := map[string]any{"name": NativeDebugName, "type": "lldb-dap", "request": "attach", "pid": "${input:blackburnNativePID}", "cwd": "${workspaceFolder}", "preLaunchTask": NativeDebugTask,
+			"debugAdapterExecutable": executable, "debugAdapterArgs": []any{"debug", "--proxy", "--dir=${workspaceFolder}"}, "sourceMap": map[string]string{guest: "${workspaceFolder}"}}
+		if err = upsert(docs["launch.json"], "configurations", "name", debug); err != nil {
+			return err
+		}
+		if err = upsert(docs["launch.json"], "inputs", "id", map[string]any{"id": "blackburnNativePID", "type": "promptString", "description": "Guest app PID (blackburn debug --launch --bundle-id ... )"}); err != nil {
+			return err
+		}
+	}
+	docs["launch.json"]["version"] = "0.2.0"
+	docs["tasks.json"]["version"] = "2.0.0"
+	for _, name := range names {
+		b, e := json.MarshalIndent(docs[name], "", "  ")
+		if e != nil {
+			return e
+		}
+		outputs[name] = append(b, '\n')
+	}
+	if o.Framework == "native" {
+		if len(bspOld) > 0 {
+			backup := bspPath + ".blackburn-backup"
+			if _, e := os.Lstat(backup); os.IsNotExist(e) {
+				if e = config.Atomic(backup, bspOld); e != nil {
+					return e
+				}
+			} else if e != nil {
+				return e
+			}
+		}
+		if _, err = nativedx.GenerateBuildServerJSON(dir, guest, o.Scheme); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		old, b := originals[name], outputs[name]
+		if bytes.Equal(old, b) {
+			continue
+		}
+		path := filepath.Join(base, name)
+		if len(old) > 0 {
+			backup := path + ".blackburn-backup"
+			if _, e := os.Lstat(backup); os.IsNotExist(e) {
+				if e = config.Atomic(backup, old); e != nil {
+					return e
+				}
+			} else if e != nil {
+				return e
+			}
+		}
+		if err = config.Atomic(path, b); err != nil {
 			return err
 		}
 	}

@@ -9,6 +9,7 @@
 #                                    screen saver, no Spotlight, no automatic update downloads,
 #                                    PATH in ~/.zshenv. --autologin reads the user's password on stdin.
 #   macbox-guest tools               Node, Ruby + CocoaPods, Go + simslim, setmode (pinned in share/versions.env)
+#   macbox-guest apple-tools         portable Ruby + xcodeproj, fastlane, XcodeGen
 #   macbox-guest xcode <Xcode.xip>   install Xcode from Apple's .xip (copy it into ~/.macbox/downloads/)
 #   macbox-guest xcode status
 #   macbox-guest runtime [<.dmg>]    the iOS Simulator runtime (downloads it from Apple without a .dmg)
@@ -207,6 +208,16 @@ base_autologin() {
   rm -f "$t"
 }
 
+base_no_reopen() {
+  defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
+  defaults write com.apple.loginwindow TALLogoutSavesState -bool false
+  defaults write NSGlobalDomain NSQuitAlwaysKeepsWindows -bool false
+  defaults write com.apple.iphonesimulator NSQuitAlwaysKeepsWindows -bool false
+  rm -rf "$HOME/Library/Saved Application State/com.apple.iphonesimulator.savedState"
+  rm -f "$HOME/Library/Preferences/ByHost/com.apple.loginwindow."*.plist
+  ok "login window & Simulator.app reopen disabled"
+}
+
 cmd_base() {
   local reduce=0 autologin=0 a
   for a in "$@"; do
@@ -227,6 +238,7 @@ cmd_base() {
   base_screensaver
   base_spotlight
   base_updates
+  base_no_reopen
   [ "$reduce" = 1 ] && base_transparency
   base_zshenv
   if [ "$autologin" = 1 ]; then
@@ -315,6 +327,54 @@ cmd_tools() {
   tools_go
   tools_simslim
   tools_setmode
+}
+
+# Apple automation uses portable Ruby, never macOS's system Ruby.
+tools_apple_cli() {
+  local gem="$HOME/.local/portable-ruby/current/bin/gem" name version f work
+  export PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/$(ruby_abi)/bin:$PATH"
+  if ! "$gem" list -i abbrev >/dev/null 2>&1; then
+    LANG="${LANG:-en_US.UTF-8}" "$gem" install --user-install --no-document abbrev
+    did "abbrev (Ruby 3.4 fastlane compatibility)"
+  fi
+  for name in xcodeproj fastlane; do
+    case "$name" in xcodeproj) version="$XCODEPROJ_VERSION" ;; fastlane) version="$FASTLANE_VERSION" ;; esac
+    if "$gem" list -i "$name" -v "$version" >/dev/null 2>&1; then
+      ok "$name $version"
+    else
+      LANG="${LANG:-en_US.UTF-8}" "$gem" install --user-install --no-document "$name" -v "$version"
+      did "$name $version"
+    fi
+  done
+  if [ -x "$MB/bin/xcodegen" ] && [ -d "$MB/share/xcodegen/SettingPresets" ] &&
+     "$MB/bin/xcodegen" --version 2>/dev/null | grep -q " $XCODEGEN_VERSION$"; then
+    ok "XcodeGen $XCODEGEN_VERSION"
+    return
+  fi
+  f="$DL/xcodegen-$XCODEGEN_VERSION.zip"
+  if [ -n "${XCODEGEN_SHA256:-}" ]; then
+    fetch "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip" "$f" "$XCODEGEN_SHA256"
+  else
+    curl -fL --retry 3 --progress-bar -o "$f.part" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+    mv "$f.part" "$f"
+  fi
+  work="$(mktemp -d "$DL/xcodegen.XXXXXX")"
+  unzip -q "$f" -d "$work"
+  [ -f "$work/xcodegen/bin/xcodegen" ] && [ -d "$work/xcodegen/share/xcodegen/SettingPresets" ] || die "invalid XcodeGen archive: $f"
+  mkdir -p "$MB/bin" "$MB/share/xcodegen"
+  ditto "$work/xcodegen/share/xcodegen/SettingPresets" "$MB/share/xcodegen/SettingPresets"
+  install -m 755 "$work/xcodegen/bin/xcodegen" "$MB/bin/xcodegen"
+  rm -rf "$work"
+  "$MB/bin/xcodegen" --version
+  did "XcodeGen $XCODEGEN_VERSION"
+}
+
+cmd_apple_tools() {
+  say "== Apple CLI tools"
+  mkdir -p "$DL" "$MB/bin"
+  export PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/$(ruby_abi)/bin:$PATH"
+  tools_ruby
+  tools_apple_cli
 }
 
 # ---------------------------------------------------------------- xcode
@@ -811,6 +871,12 @@ cmd_doctor() {
   check "$(is test -n "$v")" "Ruby $v (portable)" "no portable Ruby: macbox-guest tools"
   v="$(PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/$(ruby_abi)/bin:$PATH" LANG=en_US.UTF-8 pod --version 2>/dev/null || true)"
   check "$(is test -n "$v")" "CocoaPods $v" "no CocoaPods: macbox-guest tools"
+  v="$(PATH="$HOME/.local/portable-ruby/current/bin:$PATH" "$HOME/.local/portable-ruby/current/bin/ruby" -rxcodeproj -e 'print Xcodeproj::VERSION' 2>/dev/null || true)"
+  check "$(is test -n "$v")" "xcodeproj $v" "no xcodeproj: macbox-guest apple-tools"
+  v="$(PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/$(ruby_abi)/bin:$PATH" fastlane --version 2>/dev/null | tail -1 || true)"
+  check "$(is test -n "$v")" "$v" "no fastlane: macbox-guest apple-tools"
+  v="$("$MB/bin/xcodegen" --version 2>/dev/null || true)"
+  check "$(is test -n "$v")" "$v" "no XcodeGen: macbox-guest apple-tools"
   v="$(/usr/local/go/bin/go version 2>/dev/null | awk '{print $3}')"; check "$(is test -n "$v")" "Go ${v#go}" "no Go: macbox-guest tools"
   v="$(/usr/local/go/bin/go version -m "$HOME/go/bin/simslim" 2>/dev/null | awk '$1 == "mod" {print $3}')"
   check "$(is test -n "$v")" "simslim $v" "no simslim: macbox-guest tools"
@@ -837,6 +903,7 @@ cmd_doctor() {
 case "${1:-help}" in
   base) shift; cmd_base "$@" ;;
   tools) cmd_tools ;;
+  apple-tools) cmd_apple_tools ;;
   xcode) shift; cmd_xcode "$@" ;;
   runtime) shift; cmd_runtime "$@" ;;
   pool) shift; cmd_pool "$@" ;;

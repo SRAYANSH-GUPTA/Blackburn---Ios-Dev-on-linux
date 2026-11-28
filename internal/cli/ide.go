@@ -38,11 +38,13 @@ func (a *App) ide(c config.Config, args []string) error {
 		return fail("INVALID_ARGUMENT", "unknown ide command "+op, 2)
 	}
 	dir, mode := ".", ""
+	framework := "auto"
 	dry, asJSON := false, false
 	f, err := parse("ide "+op, args[1:], func(f *flag.FlagSet) {
-		f.StringVar(&dir, "dir", dir, "Flutter project")
+		f.StringVar(&dir, "dir", dir, "project")
+		f.StringVar(&framework, "framework", "auto", "framework")
+		f.StringVar(&mode, "mode", "", "preset")
 		if op != "status" {
-			f.StringVar(&mode, "mode", "", "preset")
 			f.BoolVar(&dry, "dry-run", false, "plan without provider calls or writes")
 		}
 		f.BoolVar(&asJSON, "json", false, "JSON output")
@@ -53,9 +55,12 @@ func (a *App) ide(c config.Config, args []string) error {
 	if f.NArg() != 0 {
 		return fail("INVALID_ARGUMENT", "unexpected IDE arguments", 2)
 	}
-	dir, err = flutterProject(dir)
+	dir, framework, err = detectFramework(dir, framework)
 	if err != nil {
 		return err
+	}
+	if framework != "flutter" {
+		return a.multiIDE(c, op, dir, framework, mode, dry, asJSON)
 	}
 	if op == "status" {
 		return a.ideStatus(dir, asJSON)
@@ -145,15 +150,15 @@ func (a *App) ide(c config.Config, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err = a.sim(&s, []string{"up"}); err != nil {
+	if err = a.simFor(context.Background(), &s, []string{"up"}, dir); err != nil {
 		return err
 	}
 	// Verify the explicit leased device is ready rather than trusting SSH alone.
-	if _, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.Device)+" -b"); err != nil {
+	if _, err = a.ssh(ep, "xcrun simctl bootstatus "+quote(s.DeviceFor(dir))+" -b"); err != nil {
 		return err
 	}
-	command[len(command)-2] = s.Device
-	result["device"] = s.Device
+	command[len(command)-2] = s.DeviceFor(dir)
+	result["device"] = s.DeviceFor(dir)
 	b, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return err
@@ -181,6 +186,13 @@ func (a *App) ide(c config.Config, args []string) error {
 }
 
 func (a *App) ideStatus(dir string, asJSON bool) error {
+	_, framework, detectErr := detectFramework(dir, "auto")
+	if detectErr != nil {
+		return detectErr
+	}
+	if framework != "flutter" {
+		return a.multiIDEStatus(dir, framework, asJSON)
+	}
 	checks := []Check{}
 	for _, name := range []string{"launch.json", "tasks.json", "settings.json"} {
 		path := filepath.Join(dir, ".vscode", name)
@@ -256,4 +268,61 @@ func hasIDEEntry(doc map[string]any, key, identity, value string) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) multiIDE(c config.Config, op, dir, framework, mode string, dry, asJSON bool) error {
+	if op == "status" {
+		return a.multiIDEStatus(dir, framework, asJSON)
+	}
+	m, _, ep, err := a.pipelineEndpoint(c, mode)
+	if err != nil {
+		return err
+	}
+	result := map[string]any{"schema_version": 1, "project": dir, "framework": framework, "mode": m, "dry_run": dry, "steps": []string{"ensure profile and guest ready", "lease and boot simulator"}}
+	if dry {
+		a.json(result)
+		return nil
+	}
+	if op == "config" {
+		err = ide.GenerateProject(dir, ide.MultiOptions{Framework: framework, Mode: m, Host: ep.SSH, Arch: ep.Architecture, Root: a.Root, MetroPort: 8101})
+		return a.pipelineResult(result, err, asJSON)
+	}
+	s, err := a.ensurePipelineSimulator(c, mode, dir)
+	if err != nil {
+		return err
+	}
+	result["device"] = s.DeviceFor(dir)
+	return a.pipelineResult(result, nil, asJSON)
+}
+func (a *App) multiIDEStatus(dir, framework string, asJSON bool) error {
+	launchName, runTask, otherTask := ide.NativeLaunchName, ide.NativeRunTask, ide.NativeTestTask
+	if framework == "react-native" {
+		launchName, runTask, otherTask = ide.RNLaunchName, ide.RNRunTask, ide.RNBuildTask
+	}
+	checks := []Check{}
+	healthy := true
+	for _, name := range []string{"launch.json", "tasks.json"} {
+		b, err := os.ReadFile(filepath.Join(dir, ".vscode", name))
+		var doc map[string]any
+		if err == nil {
+			doc, err = ide.Decode(b)
+		}
+		ok := err == nil
+		if ok {
+			if name == "launch.json" {
+				ok = hasIDEEntry(doc, "configurations", "name", launchName)
+			} else {
+				ok = hasIDEEntry(doc, "tasks", "label", ide.ReadyTask) && hasIDEEntry(doc, "tasks", "label", runTask) && hasIDEEntry(doc, "tasks", "label", otherTask)
+			}
+		}
+		detail := "Blackburn configuration present"
+		if err != nil {
+			detail = err.Error()
+		} else if !ok {
+			detail = "Blackburn configuration missing"
+		}
+		checks = append(checks, Check{name, ok, detail})
+		healthy = healthy && ok
+	}
+	return a.pipelineResult(map[string]any{"schema_version": 1, "project": dir, "framework": framework, "ok": healthy, "checks": checks}, nil, asJSON)
 }
