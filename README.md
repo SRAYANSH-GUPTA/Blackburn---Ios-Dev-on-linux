@@ -4,16 +4,25 @@
 
 ---
 
+## Live Demo — VS Code Live UI Preview & SwiftUI Hot Reload
+
+[![Blackburn Live UI Preview & SwiftUI Hot Reload on Linux](docs/assets/blackburn-live-preview-demo.gif)](docs/assets/blackburn-live-preview-demo.mp4)
+
+> **Live UI Preview is now stable.** Edit native SwiftUI (`ContentView.swift`) inside VS Code on Linux with an embedded interactive iPhone 17 Pro simulator bezel, live `IOSurface` frame streaming, and in-process hot reload on save — no Mac or physical iPhone required. ([Download / watch full 1080p60 MP4](docs/assets/blackburn-live-preview-demo.mp4))
+
+---
+
 ## 1. Overview & Mission
 
 iOS development traditionally mandates physical Apple hardware: macOS workstations for Xcode and physical iPhones for testing. **Blackburn** solves this constraint on **Intel and AMD `x86_64` Linux laptops** (Intel Core Ultra / Meteor Lake / Arrow Lake / Iris Xe, and AMD Ryzen 6000/7000/8000/AI 300 with Radeon 680M/780M/890M):
 
 - **No physical iPhone needed**: Runs authentic Apple iOS Simulator runtimes (`x86_64-apple-ios-simulator`) locally with Intel Arc (`anv`) or AMD Radeon (`radv` + `/dev/udmabuf`) hardware graphics acceleration (60–96 FPS).
 - **Multi-Framework, Zero Xcode GUI**: Build, simulate, test, and debug **Flutter**, **React Native / Expo** (Managed & Bare via Metro SSH reverse-tunnels), and **Native SwiftUI / UIKit** apps directly from Linux VS Code, the unified `blackburn` CLI, or the **Blackburn VS Code Extension** ([`blackburn-ios`](extensions/blackburn-vscode/), Xcode Workspace). Its controls cover project settings, signing, resources, compliance, diagnostics, and App Store Connect delivery.
-- **Native editor and QA tools**: SourceKit-LSP and LLDB DAP bridges, rebuild-on-change previews, crash symbolication, Instruments traces, simulator permissions/location/appearance controls, and screenshot suites. Generate extension targets, assets, string catalogs, StoreKit configurations, and source-based privacy audits.
+- **Stable Live UI Preview & SwiftUI Hot Reload**: Embedded interactive Apple-bezel iOS Simulator inside VS Code (`Blackburn: Live UI Preview`) powered by live `IOSurface` streaming (`blackburn sim stream`) and single-file Swift hot reload (`blackburn preview --hot-reload=true`), updating SwiftUI/UIKit views in-process on save without restarting the app.
+- **Native editor and QA tools**: SourceKit-LSP and LLDB DAP bridges, crash symbolication, Instruments traces, simulator permissions/location/appearance controls, and screenshot suites. Generate extension targets, assets, string catalogs, StoreKit configurations, and source-based privacy audits.
 - **Kotlin / Compose Multiplatform**: `blackburn kmp info|build|run` uses Gradle and the iOS host app on the macOS endpoint. Optional `blackburn device` deploys to a paired USB/Wi-Fi iPhone/iPad visible there. CI generation supports native, Flutter, and React Native; KMP CI requires manual configuration.
 - **Headless Signing & App Store Connect Shipping**: Manage Apple keychains, `.p12` identities, provisioning (`match`/`sigh`/automatic), `.ipa` pre-flight Mach-O validation, and TestFlight / App Store Connect uploads (`blackburn deploy`) without opening Xcode Organizer or Keychain Access.
-- **Wayland-first presentation**: Use the Native Wayland Simulator (`blackburn up --mode=local --wait=simulator`) for interactive work, `headless` for CLI automation without a display, or `hybrid` for remote Mac compilation.
+- **Wayland-first & VS Code Live UI Preview presentation**: Use the stable embedded **Live UI Preview** inside VS Code or the **Native Wayland Simulator** (`blackburn up --mode=local --wait=simulator`) for interactive work, `headless` for CLI automation without a display, or `hybrid` for remote Mac compilation.
 - **One-Command Portability**: Export your configured, tuned macOS + Xcode appliance and restore it on any new Intel or AMD laptop in under 5 minutes with `blackburn appliance export|import`.
 
 ```
@@ -163,13 +172,24 @@ The nine Xcode Workspace sections are **General & Build Settings**, **Signing & 
 | `blackburn.runTests` | Run XCTest / XCUITest |
 | `blackburn.generateIdeConfig` | Generate VS Code Launch/Tasks & buildServer.json |
 | `blackburn.openSection` | Open Xcode Workspace Section |
+| `blackburn.startLivePreview` | Start Live UI Preview |
+| `blackburn.stopLivePreview` | Stop Live UI Preview |
 | `blackburn.refresh` | Refresh All Views |
 
 **Launch Native Wayland Simulator** runs `blackburn up --mode=local --wait=simulator`, selects `blackburn view set native`, and opens Simulator.app with `blackburn sim up`. **Open Simulator.app** uses the same workflow. A usable Wayland session and native presentation support are required; a CLI restart requirement must be resolved explicitly. **Start Headless macOS VM** uses `blackburn up --mode=headless --wait=simulator`; **Stop macOS VM** runs `blackburn down`. Closing the workspace panel leaves the VM running.
 
 **Build & Run on Simulator** prepares the selected mode and invokes `blackburn build --target=simulator`. **Run XCTest / XCUITest** invokes `blackburn test`. IDE generation runs `ide config`, plus `lsp --write-bsp` for native projects. Configure `blackburn.binaryPath` (default `blackburn`) and `blackburn.defaultMode` (`local` or `headless`, default `local`).
 
-The extension calls the CLI directly; use `blackburn project info --dir=DIR --json`, `blackburn project compliance audit --dir=DIR --json`, `blackburn signing status --json`, `blackburn crash list --dir=DIR --json`, and `blackburn toolchain status --json` for structured inspection. Inspect compliance findings and review generated manifests. Signing passwords use masked inputs and child-process environment variables. App Review submission requires an explicit checkbox and native VS Code confirmation identifying the version. Build output appears in the console drawer and Blackburn iOS Output channel. The extension webview contains forms and results; simulator presentation uses native Wayland.
+The extension calls the CLI directly; use `blackburn project info --dir=DIR --json`, `blackburn project compliance audit --dir=DIR --json`, `blackburn signing status --json`, `blackburn crash list --dir=DIR --json`, and `blackburn toolchain status --json` for structured inspection. Inspect compliance findings and review generated manifests. Signing passwords use masked inputs and child-process environment variables. App Review submission requires an explicit checkbox and native VS Code confirmation identifying the version. Build output appears in the console drawer and Blackburn iOS Output channel. The Xcode Workspace webview hosts project/release forms and results, while interactive simulator presentation is available both directly inside VS Code via **Live UI Preview** and in a standalone **Native Wayland** window.
+
+### Live UI Preview (Stable)
+
+**Blackburn: Live UI Preview** (`blackburn.startLivePreview`) is **stable** and brings an interactive iPhone simulator bezel directly beside your code in VS Code:
+
+- **One-click launch**: Click **Start Live UI Preview** from any `.swift` editor title bar or the **Blackburn iOS** sidebar (**Project & Targets** / **Simulator & Wayland**).
+- **Live `IOSurface` streaming & SwiftUI/UIKit Hot Reload**: Runs `blackburn sim stream` alongside `blackburn preview --initial --hot-reload=true` to recompile body-only Swift edits into a dynamic `.dylib`, rebind symbols in-process, and redraw the running app in seconds without restarting. Structural edits automatically fall back to an incremental rebuild.
+- **Interactive device controls**: Touch and drag directly on the iPhone screen, rotate left/right, press **Home** or **Side Lock**, capture lossless PNG snapshots, toggle **Light/Dark** appearance, trigger a clean rebuild, or pop out to the **Native Wayland Simulator**.
+- **Hardened lifecycle**: Startup automatically verifies memory headroom, simulator leases, and initial device orientation; stopping or closing the preview panel leaves the macOS VM running.
 
 ### Flutter F5 & Hot Reload
 
@@ -312,9 +332,10 @@ blackburn sim open --url=myapp://home
 blackburn sim push --bundle-id=com.example.app --file=./push.apns
 blackburn sim ui --appearance=dark --content-size=large
 blackburn sim screenshots --devices=6.9 --screens=home --out=./screenshots
+blackburn sim stream --fps=24 --max-width=420 --quality=75
 blackburn lsp --dir=DIR --write-bsp              # Write buildServer.json
 blackburn debug --dir=DIR --launch --bundle-id=com.example.app
-blackburn preview --dir=DIR --once
+blackburn preview --dir=DIR --initial --hot-reload=true  # Live SwiftUI/UIKit hot reload (--once for single build)
 blackburn crash list --app=MyApp
 blackburn crash symbolicate --ips=./crash.ips --dsym=/guest/path/MyApp.app.dSYM
 blackburn profile --bundle-id=com.example.app --template=time-profiler --duration=10
@@ -350,7 +371,7 @@ blackburn config set <key> <value>            # Update config key (e.g. profiles
 
 Native `blackburn ide config --framework=native --dir=DIR` also writes
 `buildServer.json` and an LLDB DAP attach configuration with source mapping.
-`preview` rebuilds on changes rather than running an Xcode Preview canvas.
+**Live UI Preview** (`blackburn.startLivePreview`, backed by `blackburn sim stream` + `blackburn preview --hot-reload=true`) is **stable** and supports single-file SwiftUI/UIKit hot reload with automatic incremental rebuild fallback for structural edits (it streams a live iOS Simulator rather than Xcode's `#Preview` canvas).
 Compliance findings require inspection of report `OK`; they currently do not
 change the audit command's exit status. Privacy generation replaces the manifest.
 Release metadata creates an ASC version each time; metadata, screenshots, groups,
