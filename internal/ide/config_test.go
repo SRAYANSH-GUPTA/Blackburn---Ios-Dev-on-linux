@@ -17,7 +17,7 @@ func TestGenerateMergesAndIsIdempotent(t *testing.T) {
 	os.WriteFile(filepath.Join(base, "launch.json"), []byte(original), 0600)
 	os.WriteFile(filepath.Join(base, "tasks.json"), []byte(`{"tasks":[{"label":"User","command":"echo"}],"inputs":[{"id":"keep"}]}`), 0600)
 	os.WriteFile(filepath.Join(base, "settings.json"), []byte(`{"editor.fontSize":17,"dart.hotReloadOnSave":"all"}`), 0600)
-	o := Options{"headless", "macbox", "x86_64", dir}
+	o := Options{"headless", "blackburn", "x86_64", dir}
 	if err := Generate(dir, o); err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestGenerateRefusesUnsafeInputBeforeWrites(t *testing.T) {
 			base := filepath.Join(dir, ".vscode")
 			os.Mkdir(base, 0700)
 			os.WriteFile(filepath.Join(base, "tasks.json"), []byte(bad), 0600)
-			if err := Generate(dir, Options{"headless", "macbox", "x86_64", dir}); err == nil {
+			if err := Generate(dir, Options{"headless", "blackburn", "x86_64", dir}); err == nil {
 				t.Fatal("accepted malformed config")
 			}
 			if _, err := os.Stat(filepath.Join(base, "launch.json")); !os.IsNotExist(err) {
@@ -136,7 +136,7 @@ vm-service: ws://127.0.0.1:8181/
 
 func TestRegenerateWithAnotherMode(t *testing.T) {
 	dir := t.TempDir()
-	if err := Generate(dir, Options{"headless", "macbox", "x86_64", dir}); err != nil {
+	if err := Generate(dir, Options{"headless", "blackburn", "x86_64", dir}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Generate(dir, Options{"hybrid", "my-air", "arm64", dir}); err != nil {
@@ -161,7 +161,7 @@ func TestRegenerateWithAnotherMode(t *testing.T) {
 func TestGeneratedUsesBundledTools(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(t.TempDir(), "checkout with spaces")
-	if err := Generate(dir, Options{Mode: "headless", Host: "macbox", Arch: "x86_64", Root: root}); err != nil {
+	if err := Generate(dir, Options{Mode: "headless", Host: "blackburn", Arch: "x86_64", Root: root}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, ".vscode", "tasks.json"))
@@ -194,7 +194,7 @@ func TestGenerateMultiProject(t *testing.T) {
 			settings := `{"dart.customDartDapPath":"my-adapter.dart","user":true}`
 			os.WriteFile(filepath.Join(base, "settings.json"), []byte(settings), 0600)
 			root := filepath.Join(t.TempDir(), "tools with spaces")
-			o := MultiOptions{Framework: framework, Mode: "headless", Host: "macbox", Arch: "x86_64", Root: root, Scheme: "Demo", MetroPort: 8101}
+			o := MultiOptions{Framework: framework, Mode: "headless", Host: "blackburn", Arch: "x86_64", Root: root, Scheme: "Demo", MetroPort: 8101}
 			if err := GenerateProject(dir, o); err != nil {
 				t.Fatal(err)
 			}
@@ -275,7 +275,7 @@ func TestGenerateMultiValidatesBeforeWrites(t *testing.T) {
 }
 func TestGenerateProjectFlutterDelegation(t *testing.T) {
 	dir := t.TempDir()
-	if err := GenerateProject(dir, MultiOptions{Framework: "flutter", Mode: "headless", Host: "macbox", Arch: "x86_64", Root: dir}); err != nil {
+	if err := GenerateProject(dir, MultiOptions{Framework: "flutter", Mode: "headless", Host: "blackburn", Arch: "x86_64", Root: dir}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".vscode", ShimName)); err != nil {

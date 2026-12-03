@@ -9,7 +9,7 @@ description: >-
 
 # iOS UI Testing & QA (`blackburn test` + `blackburn sim`)
 
-Use a configured `macbox` or `remote-mac` endpoint with guest Xcode and a compatible simulator runtime. Linux drives the commands; Apple test execution stays on macOS. Read [references/qa-checklist.md](references/qa-checklist.md) for release coverage and evidence requirements.
+Use a configured `blackburn` or `remote-mac` endpoint with guest Xcode and a compatible simulator runtime. Linux drives the commands; Apple test execution stays on macOS. Read [references/qa-checklist.md](references/qa-checklist.md) for release coverage and evidence requirements.
 
 ---
 

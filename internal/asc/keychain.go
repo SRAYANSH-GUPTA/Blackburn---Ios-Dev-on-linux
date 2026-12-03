@@ -61,7 +61,7 @@ func runner(run Runner, env []string) Runner {
 	}
 }
 func endpoint(ep config.Endpoint) error {
-	if ep.Provider != "macbox" && ep.Provider != "remote-mac" {
+	if !ep.IsMacHost() {
 		return fmt.Errorf("signing requires a macOS endpoint")
 	}
 	if ep.SSH == "" || strings.HasPrefix(ep.SSH, "-") || strings.ContainsAny(ep.SSH, " \t\r\n\x00") {

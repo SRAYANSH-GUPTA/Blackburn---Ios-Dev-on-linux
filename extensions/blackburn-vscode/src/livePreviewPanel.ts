@@ -424,7 +424,7 @@ export class LivePreviewPanel implements vscode.Disposable {
     const match = targetUdid ? sims.find(s => s && typeof s === 'object' && (s as Record<string, unknown>).udid === targetUdid) as Record<string, unknown> | undefined : undefined;
     const raw = match && typeof match.name === 'string' ? match.name.trim() : '';
     if (!raw) return undefined;
-    return raw.replace(/\s*\(macbox[^)]*\)\s*$/i, '').trim() || raw;
+    return raw.replace(/\s*\((?:blackburn|macbox)[^)]*\)\s*$/i, '').trim() || raw;
   }
 
   private async ensureSimulatorReady(token?: number, signal?: AbortSignal): Promise<{ mode: string; udid?: string }> {

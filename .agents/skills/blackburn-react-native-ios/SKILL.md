@@ -2,7 +2,7 @@
 name: blackburn-react-native-ios
 description: >-
   Build, run, debug, and package Expo (managed or bare) and bare React Native iOS apps on Intel/AMD
-  Linux via Blackburn (`blackburn rn`, `mac-sim`, `blackburn ide`) without
+  Linux via Blackburn (`blackburn rn`, `blackburn sim`, `blackburn ide`) without
   opening Xcode. Use when detecting React Native flavors, running Expo prebuild or CocoaPods,
   starting Metro over SSH reverse tunnels, configuring VS Code tasks, or archiving a React Native
   release `.ipa` for TestFlight/App Store Connect.
@@ -64,22 +64,18 @@ Blackburn runs Metro on the Linux host, forwards it to the macOS guest over an S
 
 ---
 
-## 3. Low-RAM & Alternative Runners
+## 3. Low-RAM and headless runs
 
-- **Headless automation without an interactive viewer**:
-  ```bash
-  blackburn up --mode=headless --wait=simulator
-  blackburn rn run --dir=/path/to/app --mode=headless
-  ```
-- **`mac-sim` Wrapper (supports Expo & bare React Native)**:
-  ```bash
-  cd /path/to/app
-  mac-sim up
-  mac-sim run                  # Debug build + Metro tunnel
-  MODE=release mac-sim run     # Release build without Metro
-  MODE=go mac-sim run          # Expo Go (Expo apps only)
-  RN_FROM_SOURCE=1 mac-sim run # Build React Native core from source
-  ```
+Use the headless preset when no interactive Native Wayland window is needed.
+The rn run command prepares the configured endpoint and simulator lease:
+
+~~~bash
+blackburn up --mode=headless --wait=simulator
+blackburn rn run --dir=/path/to/app --mode=headless --variant=debug
+~~~
+
+For direct simulator control, use blackburn sim up, status, install, run, shot,
+and down. Framework-specific builds and Metro lifecycle remain under blackburn rn.
 
 ---
 

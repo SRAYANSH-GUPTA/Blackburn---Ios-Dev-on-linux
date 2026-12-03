@@ -31,7 +31,14 @@ type Endpoint struct {
 	SSH          string `toml:"ssh_alias" json:"ssh_alias"`
 	Architecture string `toml:"architecture" json:"architecture"`
 }
+
+func (ep Endpoint) IsLocalVM() bool { return ep.Provider == "blackburn" || ep.Provider == "macbox" }
+func (ep Endpoint) IsMacHost() bool { return ep.IsLocalVM() || ep.Provider == "remote-mac" }
+
 type Config struct {
+	Runtime     string              `toml:"runtime" json:"runtime"`
+	VMName      string              `toml:"vm_name" json:"vm_name"`
+	DataDir     string              `toml:"data_dir" json:"data_dir"`
 	CPUSet      string              `toml:"cpu_set" json:"cpu_set"`
 	ShaderCache string              `toml:"shader_cache_max_size" json:"shader_cache_max_size"`
 	Version     int                 `toml:"schema_version" json:"schema_version"`
@@ -59,12 +66,12 @@ func Normalize(s string) (string, error) {
 	return "", fmt.Errorf("unknown mode %q (choose %s)", s, strings.Join(Modes, ", "))
 }
 func Defaults() Config {
-	return Config{"", "2G", 1, "headless", map[string]Profile{
+	return Config{Runtime: "host", VMName: "mac", ShaderCache: "2G", Version: 1, Mode: "headless", Profiles: map[string]Profile{
 		"headless": {"local", 5120, 4, "none", "640x480", false, "slim-1x", false},
 		"studio":   {"local", 8192, 8, "native", "1920x1080", true, "slim-1x", false},
 		"hybrid":   {"lan_mac", 0, 0, "native", "", true, "dedicated", false},
 		"direct":   {"experimental_ios", 2048, 2, "native", "", true, "dedicated", true},
-	}, map[string]Endpoint{"local": {"macbox", "macbox", "x86_64"}, "lan_mac": {"remote-mac", "blackburn-air", "auto"}, "experimental_ios": {"direct-ios", "", "auto"}}}
+	}, Endpoints: map[string]Endpoint{"local": {"blackburn", "blackburn", "x86_64"}, "lan_mac": {"remote-mac", "blackburn-air", "auto"}, "experimental_ios": {"direct-ios", "", "auto"}}}
 }
 func Path() string {
 	if s := os.Getenv("BLACKBURN_CONFIG"); s != "" {
@@ -118,6 +125,23 @@ func Load(path string) (Config, error) {
 	return c, c.Validate()
 }
 func (c *Config) Validate() error {
+	if c.Runtime == "" {
+		c.Runtime = "host"
+	}
+	if c.Runtime != "host" && c.Runtime != "container" {
+		return fmt.Errorf("runtime must be host or container")
+	}
+	if c.VMName == "" {
+		c.VMName = "mac"
+	}
+	if !validVMName(c.VMName) {
+		return fmt.Errorf("vm_name must contain only letters, digits, hyphen, or underscore")
+	}
+	if c.DataDir != "" {
+		if !filepath.IsAbs(c.DataDir) || strings.ContainsAny(c.DataDir, "\x00") || hasControl(c.DataDir) {
+			return fmt.Errorf("data_dir must be empty or an absolute path without control characters")
+		}
+	}
 	if c.CPUSet != "" {
 		if _, e := hardware.List(c.CPUSet); e != nil {
 			return e
@@ -156,19 +180,23 @@ func (c *Config) Validate() error {
 		if !ok {
 			return fmt.Errorf("profile %s: unknown endpoint %s", name, p.Endpoint)
 		}
-		if ep.Provider == "macbox" && (p.Memory < 4096 || p.CPUs < 1 || p.CPUs > 256) {
+		if ep.IsLocalVM() && (p.Memory < 4096 || p.CPUs < 1 || p.CPUs > 256) {
 			return fmt.Errorf("profile %s: local memory must be >=4096 MiB and vcpus 1..256", name)
 		}
 		if ep.Provider == "remote-mac" && (p.Memory != 0 || p.CPUs != 0) {
 			return fmt.Errorf("remote profiles cannot allocate local VM resources")
 		}
-		if !strings.Contains(p.Display, "x") && ep.Provider == "macbox" {
+		if !strings.Contains(p.Display, "x") && ep.IsLocalVM() {
 			return fmt.Errorf("invalid guest_display")
 		}
 	}
 	for name, ep := range c.Endpoints {
+		if ep.Provider == "macbox" {
+			ep.Provider = "blackburn"
+			c.Endpoints[name] = ep
+		}
 		switch ep.Provider {
-		case "macbox", "remote-mac", "direct-ios":
+		case "blackburn", "remote-mac", "direct-ios":
 		default:
 			return fmt.Errorf("endpoint %s: unknown provider", name)
 		}
@@ -219,6 +247,9 @@ func Set(c *Config, key, value string) error {
 			switch f.Kind() {
 			case reflect.String:
 				f.SetString(value)
+				if len(parts) == 3 && parts[0] == "endpoints" && parts[2] == "provider" && value == "macbox" {
+					f.SetString("blackburn")
+				}
 			case reflect.Bool:
 				b, e := strconv.ParseBool(value)
 				if e != nil {
@@ -257,6 +288,14 @@ func Effective(c Config, mode string, env []string) (Config, string, error) {
 	_ = json.Unmarshal(b, &c)
 	for _, entry := range env {
 		k, v, _ := strings.Cut(entry, "=")
+		switch k {
+		case "BLACKBURN_RUNTIME":
+			c.Runtime = v
+		case "BLACKBURN_VM":
+			c.VMName = v
+		case "BLACKBURN_DATA_DIR":
+			c.DataDir = v
+		}
 		if k == "BLACKBURN_MODE" {
 			c.Mode = v
 		}
@@ -297,6 +336,27 @@ func Effective(c Config, mode string, env []string) (Config, string, error) {
 		}
 	}
 	return c, m, c.Validate()
+}
+
+func validVMName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 func Save(path string, c Config) error {
 	if e := c.Validate(); e != nil {

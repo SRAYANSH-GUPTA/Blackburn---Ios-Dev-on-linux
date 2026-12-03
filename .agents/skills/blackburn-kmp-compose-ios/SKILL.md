@@ -10,8 +10,8 @@ description: >-
 # KMP / Compose iOS, CoreDevice, and CI
 
 Source contract: `internal/cli/ecosystem.go` and `internal/ecosystem/{kmp,device,ci}.go`.
-KMP builds run on a macOS SSH endpoint (`macbox` or `remote-mac`), not a Linux Kotlin/Native
-cross-compiler. Use `macbox-ios-development` for VM/simulator lifecycle and
+KMP builds run on a macOS SSH endpoint (`blackburn` or `remote-mac`), not a Linux Kotlin/Native
+cross-compiler. Use `blackburn-ios-development` for VM/simulator lifecycle and
 `blackburn-toolchain-manager` for guest toolchain readiness. These commands do not scaffold
 KMP projects or install a JDK/Gradle toolchain. Inspect the project's Gradle wrapper, JDK,
 Kotlin/Compose requirements, and iOS wrapper before building.
@@ -60,7 +60,7 @@ blackburn kmp run --dir=/path/to/KMPApp --udid=SIMULATOR_UDID --config=Release -
 `build|run` resolve the configured macOS endpoint. Configuration is `Debug|Release`.
 Endpoint architecture `x86_64` selects `iosX64`; `arm64` selects `iosSimulatorArm64`;
 `auto` runs `uname -m` on the guest and verifies that matching target was declared.
-An Intel macbox simulator needs iosX64, not iosArm64 or iosSimulatorArm64.
+An Intel blackburn simulator needs iosX64, not iosArm64 or iosSimulatorArm64.
 
 The generated command sequence:
 
@@ -74,7 +74,7 @@ The generated command sequence:
 5. For `run`, resolve build settings using guest Python 3 (assert exactly one `.app`),
    read its bundle identifier with PlistBuddy, and invoke `xcrun simctl install` then `launch`.
 
-The implementation invokes simctl directly over SSH; it does not call `mac-sim` in this path.
+Simulator operations use SSH and simctl through the configured endpoint.
 `run` resolves the leased UDID if omitted (dry plans can fall back to `booted`) and requires
 an iOS wrapper; framework-only projects can build but cannot run. No automatic wrapper/framework
 linkage or Compose hot reload is supplied: the existing Xcode wrapper must consume the framework.

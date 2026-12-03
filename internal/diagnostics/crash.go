@@ -173,8 +173,8 @@ func ParseIPS(raw []byte) (CrashReport, error) {
 }
 
 func validateEndpoint(ep config.Endpoint) error {
-	if ep.Provider != "macbox" && ep.Provider != "remote-mac" {
-		return fmt.Errorf("diagnostics requires a macbox or remote-mac endpoint")
+	if !ep.IsMacHost() {
+		return fmt.Errorf("diagnostics requires a macOS endpoint")
 	}
 	if ep.SSH == "" || strings.HasPrefix(ep.SSH, "-") || strings.ContainsAny(ep.SSH, " \t\r\n\x00") {
 		return fmt.Errorf("invalid SSH alias")

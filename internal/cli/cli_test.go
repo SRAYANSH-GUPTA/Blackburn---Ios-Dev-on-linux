@@ -24,21 +24,43 @@ func testApp(t *testing.T) (*App, *bytes.Buffer, *[][]string) {
 	dir := t.TempDir()
 	out := &bytes.Buffer{}
 	calls := [][]string{}
-	a := &App{Out: out, Err: &bytes.Buffer{}, Root: dir, ConfigPath: filepath.Join(dir, "config.toml"), StateDir: filepath.Join(dir, "state"), Env: []string{"MACBOX_CONFIG=" + filepath.Join(dir, "absent.env"), "MACBOX_HOME=" + dir, "HOME=" + dir}, Timeout: time.Second}
+	a := &App{Out: out, Err: &bytes.Buffer{}, Root: dir, ConfigPath: filepath.Join(dir, "config.toml"), StateDir: filepath.Join(dir, "state"), Env: []string{"BLACKBURN_ENV=" + filepath.Join(dir, "absent.env"), "BLACKBURN_DATA_DIR=" + dir, "BLACKBURN_SIM_STATE_DIR=" + filepath.Join(dir, "sim"), "HOME=" + dir}, Timeout: time.Second}
+	paths := a.vmPaths(config.Defaults())
+	if err := os.MkdirAll(paths.VMDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.VMRunDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.VMDir, "vm.toml"), []byte("name='mac'\ndisk='disk.qcow2'\ncpus=4\nmemory_mib=5120\n[display]\nresolution='640x480'\n[extra_env]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ViewStatePath(), []byte("visible\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ViewerCapabilityPath(), []byte("native\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.CapabilitiesPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.CapabilitiesPath(), []byte("detach-v1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
 		calls = append(calls, append([]string{}, args...))
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.HasSuffix(joined, "view get"):
 			return "native\n", nil
-		case strings.Contains(joined, "inspect"):
-			return "true\n", nil
 		case strings.Contains(joined, "reims-ctl list"):
 			return "mac running\n", nil
 		case strings.HasSuffix(joined, "uname -m"):
 			return "x86_64\n", nil
 		case strings.Contains(joined, "list devices booted"):
 			return `{"devices":{"runtime":[{"udid":"SIM-1","state":"Booted"}]}}`, nil
+		case strings.Contains(joined, "list devices available -j") || strings.Contains(joined, "'devices' 'available' '-j'"):
+			return `{"devices":{"runtime":[{"udid":"SIM-1","name":"iPhone (blackburn slim)","state":"Booted","isAvailable":true}]}}`, nil
 		case strings.HasSuffix(joined, " udid"):
 			return "SIM-1\n", nil
 		default:
@@ -96,6 +118,80 @@ func TestStatusJSON(t *testing.T) {
 		t.Fatal("desired and running conflated")
 	}
 }
+
+func TestStatusUsesOneVMObservationForViewerAndRSS(t *testing.T) {
+	a, out, _ := testApp(t)
+	c := config.Defaults()
+	if err := a.save(Session{Mode: "studio", Profile: c.Profiles["studio"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"}); err != nil {
+		t.Fatal(err)
+	}
+	run := a.Run
+	listCalls := 0
+	a.Run = func(ctx context.Context, args, env []string) (string, error) {
+		if len(args) > 1 && args[0] == "reims-ctl" && args[1] == "list" {
+			listCalls++
+			return fmt.Sprintf(`[{"name":"mac","state":"running","pid":%d}]`, os.Getpid()), nil
+		}
+		return run(ctx, args, env)
+	}
+	if exit := a.Main([]string{"status", "--json"}); exit != 0 {
+		t.Fatal(exit, a.Err)
+	}
+	var status struct {
+		VMState    string         `json:"vm_state"`
+		ViewerType string         `json:"viewer_type"`
+		Memory     map[string]any `json:"memory"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatal(err, out.String())
+	}
+	if listCalls != 1 || status.VMState != "running" || status.ViewerType != "native" || status.Memory["qemu_rss_mib"] == nil {
+		t.Fatalf("list calls=%d status=%+v", listCalls, status)
+	}
+}
+
+func TestSSHContextUsesPrivateControlMaster(t *testing.T) {
+	a, _, calls := testApp(t)
+	if _, err := a.sshContext(context.Background(), config.Defaults().Endpoints["local"], "true"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 1 {
+		t.Fatal(*calls)
+	}
+	args := (*calls)[0]
+	joined := strings.Join(args, " ")
+	for _, option := range []string{"ControlMaster=auto", "ControlPersist=300"} {
+		if !strings.Contains(joined, "-o "+option) {
+			t.Fatalf("missing %s in %v", option, args)
+		}
+	}
+	controlPath := ""
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "ControlPath=") {
+			controlPath = strings.TrimPrefix(arg, "ControlPath=")
+		}
+	}
+	if controlPath == "" || len(args) < 3 || args[len(args)-3] != "--" || args[len(args)-2] != "blackburn" || args[len(args)-1] != "true" {
+		t.Fatalf("missing private ControlPath or SSH target delimiter: %v", args)
+	}
+	info, err := os.Stat(filepath.Dir(controlPath))
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("ControlPath directory is not private: %s (%v, %v)", controlPath, info, err)
+	}
+}
+
+func TestSSHContextRejectsInvalidEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"", "-bad", "bad alias", "bad\nalias"} {
+		a, _, calls := testApp(t)
+		if _, err := a.sshContext(context.Background(), config.Endpoint{SSH: endpoint}, "true"); err == nil {
+			t.Fatalf("accepted endpoint %q", endpoint)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("invoked SSH for invalid endpoint %q: %v", endpoint, *calls)
+		}
+	}
+}
+
 func TestDoctorJSONFailureSingleObject(t *testing.T) {
 	a, out, _ := testApp(t)
 	a.Run = func(context.Context, []string, []string) (string, error) { return "", errors.New("unavailable") }
@@ -165,7 +261,7 @@ func TestRepeatedUpDoesNotStartOrPrewarm(t *testing.T) {
 	}
 	for _, call := range *calls {
 		j := strings.Join(call, " ")
-		if strings.Contains(j, "macbox/macbox") || strings.Contains(j, "prewarm") {
+		if strings.Contains(j, "reims-ctl start mac") || strings.Contains(j, "blackburn-guest' 'prewarm'") {
 			t.Fatal(call)
 		}
 	}
@@ -197,13 +293,13 @@ func TestUpWaitSimulator(t *testing.T) {
 	if s.Device != "SIM-1" || s.Stage != "SIM_READY" {
 		t.Fatal(s)
 	}
-	hasSimUp := false
+	hasPoolList := false
 	for _, call := range *calls {
-		if strings.Contains(strings.Join(call, " "), "mac-sim up") {
-			hasSimUp = true
+		if strings.Contains(strings.Join(call, " "), "'xcrun' 'simctl' 'list' 'devices' 'available' '-j'") {
+			hasPoolList = true
 		}
 	}
-	if !hasSimUp {
+	if !hasPoolList {
 		t.Fatal(*calls)
 	}
 }
@@ -256,12 +352,20 @@ func TestSimUpReturnsExplicitUDIDAndPersists(t *testing.T) {
 	if s.Device != "SIM-1" || s.Stage != "SIM_READY" {
 		t.Fatal(s)
 	}
-	if !strings.Contains((*calls)[1][0], "prewarm") {
+	foundPrewarm := false
+	for _, call := range *calls {
+		foundPrewarm = foundPrewarm || (call[0] == "ssh" && strings.Contains(call[len(call)-1], "'prewarm'"))
+	}
+	if !foundPrewarm {
 		t.Fatal(*calls)
 	}
 }
 func TestSimRunLaunchesBundleNotBuild(t *testing.T) {
 	a, _, calls := testApp(t)
+	s := Session{Endpoint: config.Defaults().Endpoints["local"]}
+	if _, err := a.simManager(s, "", false).Up(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if exit := a.Main([]string{"sim", "run", "com.example.app"}); exit != 0 {
 		t.Fatal(exit, a.Err)
 	}
@@ -270,7 +374,7 @@ func TestSimRunLaunchesBundleNotBuild(t *testing.T) {
 		t.Fatal(last)
 	}
 	for _, call := range *calls {
-		if strings.HasSuffix(strings.Join(call, " "), "mac-sim run") {
+		if strings.Contains(strings.Join(call, " "), "simctl launch") && strings.Contains(strings.Join(call, " "), "flutter build") {
 			t.Fatal("build command used")
 		}
 	}
@@ -311,7 +415,7 @@ func TestGracefulDownNeverForces(t *testing.T) {
 	}
 	for _, call := range *calls {
 		j := strings.Join(call, " ")
-		if strings.Contains(j, "--force") || strings.Contains(j, "rm -f") || strings.Contains(j, "macbox/macbox") {
+		if strings.Contains(j, "--force") || strings.Contains(j, "rm -f") {
 			t.Fatal(call)
 		}
 	}
@@ -322,10 +426,11 @@ func TestGracefulDownNeverForces(t *testing.T) {
 }
 func TestStoppedProfilePreservesProviderFlags(t *testing.T) {
 	a, _, _ := testApp(t)
-	path := filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml")
+	path := filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml")
 	original := []byte("name='mac'\ncpus=16\nmemory_mib=8192\nextra_args=['-netdev','passt','-display','sdl']\n[extra_env]\nM2V_LIVE='keep'\n[display]\nresolution='1920x1080'\n")
 	_ = config.Atomic(path, original)
-	if e := a.applyProfile(config.Defaults().Profiles["headless"]); e != nil {
+	c := config.Defaults()
+	if e := a.vmEngine(c).ApplyProfile(c.Profiles["headless"], c); e != nil {
 		t.Fatal(e)
 	}
 	b, _ := os.ReadFile(path)
@@ -337,7 +442,7 @@ func TestStoppedProfilePreservesProviderFlags(t *testing.T) {
 		t.Fatal(v)
 	}
 	extra := v["extra_args"].([]any)
-	if len(extra) != 4 || extra[1] != "passt" || extra[3] != "none" {
+	if len(extra) != 4 || extra[1] != "passt" || extra[3] != "sdl" {
 		t.Fatal(extra)
 	}
 	backup, _ := os.ReadFile(path + ".blackburn-backup")
@@ -345,22 +450,50 @@ func TestStoppedProfilePreservesProviderFlags(t *testing.T) {
 		t.Fatal("backup changed")
 	}
 }
-func TestLegacyEnvLiteralAndPrecedence(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "legacy.env")
-	_ = os.WriteFile(p, []byte("MACBOX_HOME='/custom/home'\nMACBOX_CPUS=16\n"), 0600)
-	env, e := LegacyEnv([]string{"MACBOX_CONFIG=" + p, "MACBOX_CPUS=4"})
+func TestBlackburnEnvLiteralAndPrecedence(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "env")
+	_ = os.WriteFile(p, []byte("BLACKBURN_DATA_DIR='/custom/data'\nBLACKBURN_VM=from-file\n"), 0600)
+	env, e := LoadEnv([]string{"BLACKBURN_ENV=" + p, "BLACKBURN_VM=from-process"})
 	if e != nil {
 		t.Fatal(e)
 	}
 	joined := strings.Join(env, "\n")
-	if !strings.Contains(joined, "MACBOX_HOME=/custom/home") || strings.Contains(joined, "MACBOX_CPUS=16") {
+	if !strings.Contains(joined, "BLACKBURN_DATA_DIR=/custom/data") || !strings.Contains(joined, "BLACKBURN_VM=from-process") {
 		t.Fatal(env)
 	}
-	_ = os.WriteFile(p, []byte("MACBOX_HOME=$(touch /tmp/no)"), 0600)
-	if _, e = LegacyEnv([]string{"MACBOX_CONFIG=" + p}); e == nil {
+	_ = os.WriteFile(p, []byte("BLACKBURN_DATA_DIR=$(touch no)"), 0600)
+	if _, e = LoadEnv([]string{"BLACKBURN_ENV=" + p}); e == nil {
 		t.Fatal("accepted shell interpolation")
 	}
+	home := t.TempDir()
+	defaultPath := filepath.Join(home, ".config", "blackburn", "env")
+	if err := os.MkdirAll(filepath.Dir(defaultPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultPath, []byte("BLACKBURN_RUNTIME=container\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadEnv([]string{"HOME=" + home})
+	if err != nil || !strings.Contains(strings.Join(loaded, "\n"), "BLACKBURN_RUNTIME=container") {
+		t.Fatalf("default env file not loaded: %v %v", loaded, err)
+	}
 }
+
+func TestSessionNormalizesLegacyProvider(t *testing.T) {
+	a, _, _ := testApp(t)
+	if err := os.MkdirAll(a.StateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"mode":"headless","endpoint":{"provider":"macbox","ssh_alias":"blackburn"},"stage":"GUEST_READY"}`
+	if err := os.WriteFile(filepath.Join(a.StateDir, "session.json"), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.session()
+	if err != nil || s.Endpoint.Provider != "blackburn" || !s.Endpoint.IsLocalVM() {
+		t.Fatalf("legacy session was not normalized: %+v %v", s, err)
+	}
+}
+
 func writeMachO(t *testing.T, path string, cpu, platform uint32) {
 	t.Helper()
 	b := make([]byte, 56)
@@ -394,11 +527,13 @@ func TestPrewarmCacheInvalidatesOnReboot(t *testing.T) {
 	boot := "boot1"
 	scripts := 0
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
-		if args[0] == "ssh" {
-			return boot + " hash", nil
+		if args[0] == "ssh" && strings.Contains(args[len(args)-1], "sysctl -n kern.boottime") {
+			return boot + "\n/Library/GPUBundles/reims-graphics.bundle: gpu-hash", nil
 		}
-		scripts++
-		return "hash", nil
+		if args[0] == "ssh" && strings.Contains(args[len(args)-1], "'prewarm'") {
+			scripts++
+		}
+		return "ready", nil
 	}
 	ep := config.Defaults().Endpoints["local"]
 	for i := 0; i < 2; i++ {
@@ -426,7 +561,7 @@ func TestRepeatedUpRetriesFailedPrewarm(t *testing.T) {
 	}
 	found := false
 	for _, call := range *calls {
-		found = found || strings.Contains(call[0], "prewarm-metal")
+		found = found || (call[0] == "ssh" && strings.Contains(call[len(call)-1], "'prewarm'"))
 	}
 	if !found {
 		t.Fatal("readiness bypassed")
@@ -448,23 +583,27 @@ func TestHybridCannotOrphanActiveLocalSession(t *testing.T) {
 	}
 }
 func TestColdHeadlessLaunchAppliesSettingsAndReadiness(t *testing.T) {
-	a, _, calls := testApp(t)
+	a, _, _ := testApp(t)
 	a.AvailableMiB = func() int64 { return 32768 }
-	path := filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml")
+	path := filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml")
 	_ = config.Atomic(path, []byte("name='mac'\ncpus=8\nmemory_mib=8192\n"))
 	base := a.Run
 	launches := 0
+	running := false
 	a.Run = func(ctx context.Context, args, env []string) (string, error) {
-		if strings.Contains(strings.Join(args, " "), "inspect") {
-			*calls = append(*calls, args)
-			return "false", nil
-		}
-		if strings.HasSuffix(args[0], "macbox/macbox") {
-			launches++
-			joined := strings.Join(env, "\n")
-			if !strings.Contains(joined, "MACBOX_HEADLESS=true") || !strings.Contains(joined, "MACBOX_RESOLUTION=640x480") {
-				t.Fatal(env)
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "reims-ctl list"):
+			if running {
+				return "mac running", nil
 			}
+			return "mac stopped", nil
+		case strings.Contains(joined, "reims-ctl start mac"):
+			launches++
+			if !strings.Contains(joined, "--headless") {
+				t.Fatal(args)
+			}
+			running = true
 		}
 		return base(ctx, args, env)
 	}
@@ -487,7 +626,7 @@ func TestMemoryAdmissionBeforeMutation(t *testing.T) {
 	a.AvailableMiB = func() int64 { return 100 }
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
 		*calls = append(*calls, args)
-		return "false", nil
+		return "mac stopped", nil
 	}
 	if exit := a.Main([]string{"up"}); exit != 4 {
 		t.Fatal(exit)
@@ -522,11 +661,19 @@ func TestLocalStudioMemoryAdmission16GB(t *testing.T) {
 		if err := config.Atomic(a.ConfigPath, raw); err != nil {
 			t.Fatal(err)
 		}
-		_ = config.Atomic(filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml"), []byte("cpus=4\nmemory_mib=5120\n"))
+		_ = config.Atomic(filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml"), []byte("cpus=4\nmemory_mib=5120\n"))
 		origRun := a.Run
+		running := false
 		a.Run = func(ctx context.Context, args, env []string) (string, error) {
-			if strings.HasSuffix(strings.Join(args, " "), "inspect --format {{.State.Running}} macbox") {
-				return "false", errors.New("no such object")
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "reims-ctl list") {
+				if running {
+					return "mac running", nil
+				}
+				return "mac stopped", nil
+			}
+			if strings.Contains(joined, "reims-ctl start mac") {
+				running = true
 			}
 			return origRun(ctx, args, env)
 		}
@@ -557,7 +704,7 @@ func TestHybridDownKeepsMacRunning(t *testing.T) {
 		t.Fatal(*calls)
 	}
 }
-func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
+func TestGracefulShutdownStopsNativeVM(t *testing.T) {
 	a, _, calls := testApp(t)
 	c := config.Defaults()
 	_ = a.save(Session{Mode: "studio", Profile: c.Profiles["studio"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
@@ -566,8 +713,6 @@ func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
 		*calls = append(*calls, args)
 		joined := strings.Join(args, " ")
 		switch {
-		case strings.Contains(joined, "inspect"):
-			return "true", nil
 		case strings.Contains(joined, "reims-ctl list"):
 			if running {
 				return "mac running", nil
@@ -575,11 +720,6 @@ func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
 			return "mac stopped", nil
 		case strings.Contains(joined, "shutdown -h now"):
 			running = false
-			return "", nil
-		case len(args) > 1 && (args[1] == "stop" || args[1] == "rm"):
-			if running {
-				t.Fatal("container stopped before VM")
-			}
 			return "", nil
 		}
 		return "", nil
@@ -591,12 +731,13 @@ func TestGracefulShutdownRetiresContainerOnlyAfterVMStops(t *testing.T) {
 	if s.Stage != "STOPPED" {
 		t.Fatal(s)
 	}
-	last := (*calls)[len(*calls)-1]
-	if len(last) < 2 || last[1] != "rm" {
-		t.Fatal(*calls)
+	for _, call := range *calls {
+		if strings.Contains(strings.Join(call, " "), "reims-ctl stop mac") {
+			t.Fatal("graceful guest shutdown unnecessarily stopped the VM", call)
+		}
 	}
 }
-func TestGracefulShutdownToleratesSSHDisconnectAndLowercaseNoSuch(t *testing.T) {
+func TestGracefulShutdownToleratesSSHDisconnect(t *testing.T) {
 	a, _, _ := testApp(t)
 	c := config.Defaults()
 	_ = a.save(Session{Mode: "local", Profile: c.Profiles["local"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
@@ -604,11 +745,6 @@ func TestGracefulShutdownToleratesSSHDisconnectAndLowercaseNoSuch(t *testing.T) 
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
 		joined := strings.Join(args, " ")
 		switch {
-		case strings.Contains(joined, "inspect"):
-			if !running {
-				return "Error: no such object: macbox", errors.New("exit status 1")
-			}
-			return "true", nil
 		case strings.Contains(joined, "reims-ctl list"):
 			if running {
 				return "mac running", nil
@@ -632,16 +768,19 @@ func TestGracefulShutdownFailsOnRealSSHError(t *testing.T) {
 	a, _, _ := testApp(t)
 	c := config.Defaults()
 	_ = a.save(Session{Mode: "local", Profile: c.Profiles["local"], Endpoint: c.Endpoints["local"], Stage: "SIM_READY"})
+	stopped := false
 	a.Run = func(_ context.Context, args, env []string) (string, error) {
 		joined := strings.Join(args, " ")
 		switch {
-		case strings.Contains(joined, "inspect"):
-			return "true", nil
 		case strings.Contains(joined, "reims-ctl list"):
+			if stopped {
+				return "mac stopped", nil
+			}
 			return "mac running", nil
 		case strings.Contains(joined, "shutdown -h now"):
 			return "ssh: connect to host 127.0.0.1 port 50922: Connection refused", errors.New("exit status 255")
-		case strings.HasSuffix(joined, "reims-ctl stop mac"):
+		case strings.Contains(joined, "reims-ctl stop mac"):
+			stopped = true
 			return "", errors.New("ACPI unavailable")
 		}
 		return "", nil
@@ -721,34 +860,41 @@ func TestUpSSHWaitStopsWithVMOrContext(t *testing.T) {
 			a.Timeout = 200 * time.Millisecond
 			a.AvailableMiB = func() int64 { return 20000 }
 			a.ProbeHardware = func() (hardware.Report, error) { return hardware.Report{}, nil }
-			if err := config.Atomic(filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml"), []byte("cpus=4\nmemory_mib=5120\n")); err != nil {
+			if err := config.Atomic(filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml"), []byte("cpus=4\nmemory_mib=5120\n")); err != nil {
 				t.Fatal(err)
 			}
 			sshCalls := 0
 			started := false
-			retired := false
+			running := false
 			a.Run = func(ctx context.Context, args, env []string) (string, error) {
 				joined := strings.Join(args, " ")
 				switch {
-				case strings.HasSuffix(joined, "macbox/macbox up"):
+				case strings.Contains(joined, "reims-ctl list"):
+					if running {
+						return "mac running", nil
+					}
+					return "mac stopped", nil
+				case strings.Contains(joined, "reims-ctl start mac"):
 					started = true
+					running = true
 					if _, ok := ctx.Deadline(); !ok {
 						t.Fatal("startup context lacks deadline")
 					}
 				case args[0] == "ssh":
 					sshCalls++
+					if !canceled {
+						running = false
+					}
 					if !started {
 						t.Fatal("SSH before startup")
 					}
 					if canceled {
 						<-ctx.Done()
+						running = false
 						return "", ctx.Err()
 					}
+					running = false
 					return "connection refused", errors.New("ssh failed")
-				case strings.Contains(joined, "inspect"):
-					return "false", nil
-				case len(args) > 1 && args[1] == "rm":
-					retired = true
 				}
 				return "", nil
 			}
@@ -756,8 +902,8 @@ func TestUpSSHWaitStopsWithVMOrContext(t *testing.T) {
 			if exit := a.Main([]string{"up", "--mode=headless"}); exit != 5 {
 				t.Fatal(exit, a.Err)
 			}
-			if time.Since(start) > time.Second || sshCalls != 1 || !retired {
-				t.Fatal("startup did not fail fast", sshCalls, retired)
+			if time.Since(start) > time.Second || sshCalls != 1 || !started {
+				t.Fatal("startup did not fail fast", sshCalls, started)
 			}
 			s, err := a.session()
 			if err != nil || s.Stage != "STOPPED" || s.Device != "" {
@@ -786,25 +932,19 @@ func TestDownFallsBackToGracefulACPI(t *testing.T) {
 			a.Run = func(_ context.Context, args, env []string) (string, error) {
 				*calls = append(*calls, args)
 				joined := strings.Join(args, " ")
-				if strings.Contains(joined, "--force") || strings.Contains(joined, "rm -f") || strings.Contains(joined, "macbox/macbox") {
+				if strings.Contains(joined, "--force") || strings.Contains(joined, "rm -f") {
 					t.Fatal("unsafe shutdown", args)
 				}
 				switch {
-				case strings.Contains(joined, "inspect"):
-					return "true", nil
-				case strings.HasSuffix(joined, "reims-ctl list"):
+				case strings.Contains(joined, "reims-ctl list"):
 					if stopped {
 						return "mac stopped", nil
 					}
 					return "mac running", nil
 				case args[0] == "ssh":
 					return sshError, errors.New("exit status 255")
-				case strings.HasSuffix(joined, "reims-ctl stop mac"):
+				case strings.Contains(joined, "reims-ctl stop mac"):
 					stopped = true
-				case len(args) > 1 && (args[1] == "stop" || args[1] == "rm"):
-					if !stopped {
-						t.Fatal("retired container before QEMU stopped")
-					}
 				}
 				return "", nil
 			}
@@ -864,9 +1004,7 @@ func TestDownPreemptsOnlyVerifiedStartup(t *testing.T) {
 			a.Run = func(_ context.Context, args, env []string) (string, error) {
 				joined := strings.Join(args, " ")
 				switch {
-				case strings.Contains(joined, "inspect"):
-					return "true", nil
-				case strings.HasSuffix(joined, "reims-ctl list"):
+				case strings.Contains(joined, "reims-ctl list"):
 					if stopped {
 						return "mac stopped", nil
 					}
@@ -964,16 +1102,16 @@ func TestDownClearsLocalSimulatorState(t *testing.T) {
 			if err := a.save(s); err != nil {
 				t.Fatal(err)
 			}
-			state := a.macsimStateDir(&s)
-			for _, name := range []string{"claims/slim-1", "claims/slim-2", "holders/SIM-1.123", "slim-1/app", "slim-2/idle-shutdown"} {
-				path := filepath.Join(state, name)
-				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte("stale"), 0600); err != nil {
-					t.Fatal(err)
-				}
+			manager := a.simManager(s, a.Root, false)
+			if _, err := manager.Up(context.Background()); err != nil {
+				t.Fatal(err)
 			}
+			release := func() {}
+			if running {
+				release = a.registerSimHolder(&s, "SIM-1")
+				defer release()
+			}
+			state := manager.StateDir
 			live := running
 			original := a.Run
 			a.Run = func(ctx context.Context, args, env []string) (string, error) {
@@ -988,9 +1126,6 @@ func TestDownClearsLocalSimulatorState(t *testing.T) {
 					live = false
 					return "", nil
 				}
-				if strings.Contains(joined, "mac-sim") {
-					t.Fatal("cleanup invoked external mac-sim", args)
-				}
 				return original(ctx, args, env)
 			}
 			if err := a.down(s, time.Second); err != nil {
@@ -1003,7 +1138,7 @@ func TestDownClearsLocalSimulatorState(t *testing.T) {
 			if a.hasLocalSimClaims(&s) {
 				t.Fatal("claims retained")
 			}
-			for _, pattern := range []string{"holders/*", "*/app", "*/idle-shutdown"} {
+			for _, pattern := range []string{"claims/*", "holders/*"} {
 				files, _ := filepath.Glob(filepath.Join(state, pattern))
 				if len(files) > 0 {
 					t.Fatal(files)
@@ -1044,7 +1179,7 @@ func TestPausedVMRefusesLifecycleAndReportsState(t *testing.T) {
 			}
 			for _, call := range *calls {
 				j := strings.Join(call, " ")
-				if !strings.Contains(j, "inspect") && !strings.Contains(j, "reims-ctl list") {
+				if !strings.Contains(j, "reims-ctl list") {
 					t.Fatal("paused VM mutated", call)
 				}
 			}
@@ -1057,9 +1192,9 @@ func TestPausedVMRefusesLifecycleAndReportsState(t *testing.T) {
 }
 func TestExtractValidUDIDIgnoresTransportNoise(t *testing.T) {
 	for _, tc := range []struct{ out, want string }{
-		{"Warning: Permanently added 'macbox'\nup: slim-1 (slim) 01234567-89AB-CDEF-0123-456789ABCDEF\nT3 Code: call device_open\n", "01234567-89AB-CDEF-0123-456789ABCDEF"},
-		{"Warning: host key changed\nSIM-1\nPseudo-terminal will not be allocated\nmac-sim: notice\n", "SIM-1"},
-		{"Warning: anything\nmac-sim: failure\nT3 Code: hint\nPseudo-terminal warning\n", ""},
+		{"Warning: Permanently added 'blackburn'\nup: slim-1 (slim) 01234567-89AB-CDEF-0123-456789ABCDEF\nT3 Code: call device_open\n", "01234567-89AB-CDEF-0123-456789ABCDEF"},
+		{"Warning: host key changed\nSIM-1\nPseudo-terminal will not be allocated\nblackburn-sim: notice\n", "SIM-1"},
+		{"Warning: anything\nblackburn-sim: failure\nT3 Code: hint\nPseudo-terminal warning\n", ""},
 		{"bad device\n\x00SIM-1\n", ""},
 		{"up: slim-1 (slim) invalid!\n", ""},
 	} {
@@ -1085,9 +1220,9 @@ func TestSimulatorUpRollsBackNewLease(t *testing.T) {
 					*calls = append(*calls, args)
 					return "", errors.New("cannot open Simulator")
 				}
-				if strings.HasSuffix(joined, "mac-sim up") {
+				if strings.Contains(joined, "'xcrun' 'simctl' 'list' 'devices' 'available' '-j'") {
 					*calls = append(*calls, args)
-					return "Warning: SSH notice\nup: slim-1 (slim) SIM-1\nT3 Code: hint\n", nil
+					return `{"devices":{"runtime":[{"udid":"SIM-1","name":"iPhone pool (blackburn slim 1)","state":"Booted","isAvailable":true}]}}`, nil
 				}
 				return original(ctx, args, env)
 			}
@@ -1097,11 +1232,8 @@ func TestSimulatorUpRollsBackNewLease(t *testing.T) {
 			down := false
 			for _, call := range *calls {
 				j := strings.Join(call, " ")
-				if strings.HasSuffix(j, "mac-sim down") {
+				if strings.Contains(j, "'xcrun' 'simctl' 'shutdown' 'SIM-1'") {
 					down = true
-				}
-				if strings.HasSuffix(j, "mac-sim udid") {
-					t.Fatal("ignored valid up output")
 				}
 			}
 			if down == existing {
@@ -1113,15 +1245,16 @@ func TestSimulatorUpRollsBackNewLease(t *testing.T) {
 		})
 	}
 }
-func TestMacsimStateNamespacesAndHolder(t *testing.T) {
+func TestSimulatorPoolStateAndHolder(t *testing.T) {
 	a, _, _ := testApp(t)
 	s := Session{Endpoint: config.Endpoint{SSH: "user@remote:22"}}
-	want := filepath.Join(a.env("HOME", ""), ".local/state/macbox/mac-sim-user-remote-22")
-	if got := a.macsimStateDir(&s); got != want {
-		t.Fatal(got, want)
+	want := a.env("BLACKBURN_SIM_STATE_DIR", "")
+	manager := a.simManager(s, "", false)
+	if manager.StateDir != want {
+		t.Fatal(manager.StateDir, want)
 	}
 	release := a.registerSimHolder(&s, "sim-1")
-	path := filepath.Join(want, "holders", fmt.Sprintf("SIM-1.%d", os.Getpid()))
+	path := filepath.Join(manager.StateDir, "holders", fmt.Sprintf("SIM-1.%d", os.Getpid()))
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
@@ -1130,8 +1263,8 @@ func TestMacsimStateNamespacesAndHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	override := t.TempDir()
-	a.Env = append([]string{"MAC_SIM_STATE_DIR=" + override}, a.Env...)
-	if a.macsimStateDir(&s) != override {
+	a.Env = append([]string{"BLACKBURN_SIM_STATE_DIR=" + override}, a.Env...)
+	if a.simManager(s, "", false).StateDir != override {
 		t.Fatal("explicit override ignored")
 	}
 }
@@ -1142,13 +1275,13 @@ func TestSimUpSaveFailureRollsBack(t *testing.T) {
 	s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"]}
 	original := a.Run
 	a.Run = func(ctx context.Context, args, env []string) (string, error) {
-		if strings.HasSuffix(strings.Join(args, " "), "mac-sim up") {
+		if strings.Contains(strings.Join(args, " "), "'xcrun' 'simctl' 'list' 'devices' 'available' '-j'") {
 			*calls = append(*calls, args)
 			// An existing directory makes the atomic session rename fail.
 			if err := os.MkdirAll(filepath.Join(a.StateDir, "session.json"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			return "up: slim-1 (slim) SIM-1\n", nil
+			return `{"devices":{"runtime":[{"udid":"SIM-1","name":"iPhone pool (blackburn slim 1)","state":"Booted","isAvailable":true}]}}`, nil
 		}
 		return original(ctx, args, env)
 	}
@@ -1156,7 +1289,7 @@ func TestSimUpSaveFailureRollsBack(t *testing.T) {
 		t.Fatal("save should fail")
 	}
 	last := (*calls)[len(*calls)-1]
-	if !strings.HasSuffix(strings.Join(last, " "), "mac-sim down") {
+	if !strings.Contains(strings.Join(last, " "), "'xcrun' 'simctl' 'shutdown' 'SIM-1'") {
 		t.Fatal("no rollback", *calls)
 	}
 	if s.Device != "" || len(s.ProjectDevices) != 0 {
@@ -1257,5 +1390,20 @@ func TestExecuteCancellationSignalsChildren(t *testing.T) {
 	}
 	if _, err := os.Stat(stopped); err != nil {
 		t.Fatal("child did not receive SIGTERM", err)
+	}
+}
+
+func TestExecuteBytesSeparatesStderrFromStdout(t *testing.T) {
+	a := New(t.TempDir())
+	if a.RunBytes == nil {
+		t.Fatal("New did not initialize RunBytes")
+	}
+	got, err := ExecuteBytes(context.Background(), []string{"sh", "-c", `printf '\211PNG\r\n\032\n'; printf 'stderr note\n' >&2`}, os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("ExecuteBytes=%v want %v", got, want)
 	}
 }

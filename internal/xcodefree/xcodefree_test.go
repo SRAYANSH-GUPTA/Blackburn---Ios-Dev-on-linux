@@ -342,7 +342,7 @@ func TestIcon(t *testing.T) {
 func TestNative(t *testing.T) {
 	dir := initTest(t, "swiftui")
 	ctx := context.Background()
-	ep := config.Endpoint{Provider: "macbox", SSH: "macbox", Architecture: "x86_64"}
+	ep := config.Endpoint{Provider: "blackburn", SSH: "blackburn", Architecture: "x86_64"}
 	var calls [][]string
 	client := Client{Env: []string{"TEST=1"}, Run: func(_ context.Context, args, env []string) (string, error) {
 		calls = append(calls, args)
@@ -502,7 +502,7 @@ targets:
 func TestNativeInvalidJSON(t *testing.T) {
 	dir := initTest(t, "swiftui")
 	client := Client{Run: func(context.Context, []string, []string) (string, error) { return "not JSON", nil }}
-	ep := config.Endpoint{SSH: "macbox"}
+	ep := config.Endpoint{SSH: "blackburn"}
 	if _, e := client.GenerateXcodeproj(context.Background(), dir, ep, false); e == nil {
 		t.Fatal("accepted invalid listing")
 	}
@@ -609,7 +609,7 @@ func TestNestedProjectDiscovery(t *testing.T) {
 			if err != nil || summaryRoot(s) != root {
 				t.Fatal(s, err)
 			}
-			r, err := (Client{}).Build(context.Background(), dir, config.Endpoint{SSH: "macbox"}, BuildOptions{DryRun: true})
+			r, err := (Client{}).Build(context.Background(), dir, config.Endpoint{SSH: "blackburn"}, BuildOptions{DryRun: true})
 			if err != nil || r.Commands[1][len(r.Commands[1])-2] != root+"/" {
 				t.Fatal(r, err)
 			}
@@ -646,7 +646,7 @@ func TestSwiftPMBuildAndTest(t *testing.T) {
 		}
 		return "", nil
 	}}
-	ep := config.Endpoint{SSH: "macbox"}
+	ep := config.Endpoint{SSH: "blackburn"}
 	for _, dry := range []bool{true, false} {
 		calls = nil
 		r, err := client.Build(context.Background(), dir, ep, BuildOptions{UDID: "SIM-42", DryRun: dry})
@@ -733,7 +733,7 @@ func TestSwiftPMWithIOSChild(t *testing.T) {
 	bundle := filepath.Join(t.TempDir(), "App.swiftpm")
 	writeTest(t, filepath.Join(bundle, "Package.swift"), playgroundManifest)
 	writeTest(t, filepath.Join(bundle, "ios", "source.swift"), "")
-	r, err := (Client{}).Build(context.Background(), bundle, config.Endpoint{SSH: "macbox"}, BuildOptions{DryRun: true})
+	r, err := (Client{}).Build(context.Background(), bundle, config.Endpoint{SSH: "blackburn"}, BuildOptions{DryRun: true})
 	if err != nil || !strings.HasSuffix(r.Workspace, "/App.swiftpm") || r.Commands[1][len(r.Commands[1])-2] != bundle+"/" {
 		t.Fatal(r, err)
 	}
@@ -842,7 +842,7 @@ let package = Package(
 
 func TestFastPreviewBuildOptions(t *testing.T) {
 	dir := initTest(t, "swiftui")
-	ep := config.Endpoint{SSH: "macbox"}
+	ep := config.Endpoint{SSH: "blackburn"}
 	var calls [][]string
 	c := Client{Run: func(_ context.Context, args, _ []string) (string, error) { calls = append(calls, args); return "", nil }}
 	o := BuildOptions{UDID: "SIM", ControlPath: "/tmp/control socket", SkipXcodegen: true, SkipBootStatus: true,

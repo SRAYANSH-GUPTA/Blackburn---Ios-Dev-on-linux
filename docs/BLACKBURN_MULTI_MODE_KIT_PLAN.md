@@ -1,5 +1,13 @@
 # Blackburn Multi-Mode Developer Kit — Architecture & Implementation Plan
 
+> **Current source of truth:** The native VM engine is implemented. Use
+> [NATIVE_VM_ENGINE_ARCHITECTURE.md](NATIVE_VM_ENGINE_ARCHITECTURE.md) for the
+> shipped runtime and [BLACKBURN_CLI.md](BLACKBURN_CLI.md) for implemented
+> commands and configuration. This document preserves the earlier multi-mode
+> proposal; roadmap examples below describe proposals unless the current CLI
+> reference lists them.
+
+
 **Status:** Proposed implementation contract; not a declaration of shipped capabilities.  
 **Baseline:** Working tree inspected on 2026-11-06; Intel Linux / Meteor Lake reference host.  
 **Audience:** Runtime, graphics, toolchain, CLI, IDE, release, and QA engineers.  
@@ -30,7 +38,7 @@ The [operational manual](BLACKBURN_IOS_DEVELOPMENT_MANUAL.md), [headless design 
 
 | Item | Baseline inspected | Required product behavior |
 | --- | --- | --- |
-| Local and browser presentation | `macbox view local\|stream` exists; switches call down/up | Independent viewer lifecycle; transactional switches |
+| Local and browser presentation | `blackburn view set native|none` exists; switches call down/up | Independent viewer lifecycle; transactional switches |
 | Browser transport | Selkies H.264 over WebSocket, host loopback port 6081 | Preserve working transport; add validated WebRTC option |
 | Native close button | QEMU Apple graphics close callback requests host-UI poweroff | Detach/hide presentation; never request shutdown |
 | True headless | Source-supported `-display none` and persisted `REIMS_VGPU_WINDOW=0`; launcher integration pending | Shipped headless backend with app-rendering acceptance tests |
@@ -108,7 +116,7 @@ Window-close protection is a prerequisite for calling this mode production-ready
 4. Prefer stream demotion only when a compatible independent presentation endpoint already exists. Otherwise remain safely backgrounded and report `view=none`; starting private Sway alone cannot migrate the existing native window.
 5. Offer an explicit `blackburn down` action for shutdown. A legacy unpatched close path must fail the studio capability gate, with stream available as the safe interactive preset.
 
-Preserving the VM on native window closure is mandatory; live transfer to another compositor is a separate feature. Do not implement “demotion” by issuing today's `macbox view stream`, which restarts the VM.
+Preserving the VM on native window closure is mandatory; live transfer to another compositor is a separate feature. Do not implement “demotion” by issuing today's `blackburn view set none`, which restarts the VM.
 
 ### 2.5 Mode 4 — hybrid / remote
 
@@ -130,13 +138,13 @@ Generic native Swift builds can delegate missing proprietary tools to the remote
 
 Define a distinct provider for direct QEMU iOS execution, initially evaluating vphone-linux. Keep device-model names as provider capabilities: legacy `t8030`, possible `t8130`, and newer virtual research models are not interchangeable aliases. Validate exact firmware/model/QEMU combinations; do not advertise a model because a project name mentions it.
 
-This path bypasses macOS and CoreSimulator. On Intel Linux, ARM64 iOS CPU execution requires translation/emulation rather than the x86_64 KVM path used by macbox. Legacy Inferno/t8030 software-rendered configurations and newer GPU-enabled vphone implementations need separate performance and compatibility matrices.
+This path bypasses macOS and CoreSimulator. On Intel Linux, ARM64 iOS CPU execution requires translation/emulation rather than the x86_64 KVM path used by the local x86_64 VM. Legacy Inferno/t8030 software-rendered configurations and newer GPU-enabled vphone implementations need separate performance and compatibility matrices.
 
 - Require an ARM64 **device** artifact, correct ABI/deployment target, and provider-supported signing/entitlements. Simulator `.app` bundles are incompatible even when both architectures happen to be ARM64.
 - Abstract install/launch/log/input/framebuffer behind the provider interface; discover any `vphoned`/vsock protocol and authentication from the pinned provider before enabling it.
 - Treat reims-vgpu/metal2vulkan acceleration, approximately 2.5 GiB total RAM, fast install, and reload as experimental objectives until measured locally.
 - Verify JIT/debug entitlement behavior independently; if Flutter debug/JIT cannot run, report hot reload unsupported and evaluate AOT rebuild/relaunch. Do not infer CoreDevice or simctl support.
-- Isolate image provisioning, firmware provenance, persistent data, and transport permissions from macbox. No automatic migration of CoreSimulator device data into direct iOS images.
+- Isolate image provisioning, firmware provenance, persistent data, and transport permissions from the local macOS VM. No automatic migration of CoreSimulator device data into direct iOS images.
 
 `blackburn up --mode=direct` requires the experimental feature flag and a passing provider-specific doctor. Failure must leave stable macOS profiles untouched.
 
@@ -229,7 +237,7 @@ blackburn down --timeout=120s
 
 `sim up` returns an explicit UDID; subsequent commands select `--session`/`--device` or the current session's lease, never an ambiguous global `booted`. `sim install` validates the artifact without compiling it. `run` owns build/install/debug coordination. `sim run` launches an installed bundle and does not imply an incremental compiler.
 
-Add `mode plan <mode>`, `events --follow`, `logs`, `diagnose --output`, `sim list`, `sim release`, `upgrade --plan`, and `config migrate --from-macbox`. A migration reads legacy env settings, writes validated TOML, and preserves the original files. Do not source arbitrary project-provided shell env files as configuration.
+Add `mode plan <mode>`, `events --follow`, `logs`, `diagnose --output`, `sim list`, `sim release`, `upgrade --plan`, and `blackburn vm migrate --dry-run / blackburn vm migrate`. A migration reads legacy env settings, writes validated TOML, and preserves the original files. Do not source arbitrary project-provided shell env files as configuration.
 
 ### 4.2 Automation output and errors
 
@@ -259,8 +267,8 @@ recovery_hold_seconds = 30
 build_jobs = 2
 
 [endpoints.local]
-provider = "macbox"
-ssh_alias = "macbox"
+provider = "blackburn"
+ssh_alias = "blackburn"
 gpu_selector = "auto"
 
 [endpoints.lan_mac]
@@ -409,7 +417,7 @@ The default presets have different guest RAM allocations. Even a future live str
 
 Preservation means device data, installed apps, selected runtime/UDID, logs, and project state. It does not guarantee app process memory, unsaved editor buffers, in-flight tests, or breakpoint execution position. Avoid claiming GPU VM snapshots are portable or supported. Persistent guest disks and stopped-device backups are the initial recovery mechanism.
 
-Do not call the legacy `macbox down` forced fallback automatically during a transition. If graceful shutdown times out, leave the session blocked with a recoverable error. `blackburn down --force` is a separate explicit action. Never restart a shared endpoint to satisfy one client's view request.
+Do not call the legacy `blackburn down` forced fallback automatically during a transition. If graceful shutdown times out, leave the session blocked with a recoverable error. `blackburn down --force` is a separate explicit action. Never restart a shared endpoint to satisfy one client's view request.
 
 ## 7. Robustness and safety guards
 
@@ -417,7 +425,7 @@ Do not call the legacy `macbox down` forced fallback automatically during a tran
 
 Integrate [blackburn-prewarm-metal.sh](../scripts/blackburn-prewarm-metal.sh) at the `GUEST_READY → PREWARMED` barrier. Its current behavior sequentially hashes the AppleParavirtGPU Metal plugin, verifies its code signature, and invokes `xcrun simctl list devices`. This is a per-boot APFS/page-in workaround, not filesystem repair.
 
-Refactor its hard-coded `ssh macbox` into a provider guest-execution operation with explicit endpoint, user, deadlines, and captured stderr. Key success by boot identity plus plugin hash; repeat after reboot or relevant component change, not on every screenshot. Prewarm must precede simulator boot and the first Metal-dependent operation. Optionally add a tiny known Metal render probe after signature verification; validate its output rather than treat simctl enumeration as a GPU test.
+Refactor its hard-coded `ssh blackburn` into a provider guest-execution operation with explicit endpoint, user, deadlines, and captured stderr. Key success by boot identity plus plugin hash; repeat after reboot or relevant component change, not on every screenshot. Prewarm must precede simulator boot and the first Metal-dependent operation. Optionally add a tiny known Metal render probe after signature verification; validate its output rather than treat simctl enumeration as a GPU test.
 
 If signature verification fails, block app launch and report integrity failure. A transient read/SSH failure gets at most two bounded retries. Do not suppress failures, disable code signing, modify the sealed system volume, or call the hash read a disk repair.
 
@@ -454,7 +462,7 @@ Doctor runs `xcode-select -p`, `xcodebuild -version` where supported, `xcrun --f
 
 Compile/import a small Swift program against the selected SDK and run a minimal simulator app to detect real module and deployment-target incompatibility. A higher Swift version number is not proof of compatibility. Likewise, do not hard-code “latest Xcode” or a global last-Intel version claim: probe actual Mach-O slices and consult the certified bundle matrix. CLT alone must not be assumed to supply a complete CoreSimulator environment.
 
-On mismatch, block the affected build/start stage with precise evidence. Offer a repair plan using matching packages, package-signature verification, backups, and slice checks. Reuse [repair-macbox-xcode.sh](../scripts/repair-macbox-xcode.sh) only after converting its broad installer behavior into an explicit, scoped repair transaction. Doctor must never run installers or overwrite frameworks itself. Do not mix private frameworks from arbitrary Xcode builds to satisfy receipt checks.
+On mismatch, block the affected build/start stage with precise evidence. Offer a repair plan using matching packages, package-signature verification, backups, and slice checks. Reuse [blackburn-repair-xcode.sh](../scripts/blackburn-repair-xcode.sh) only after converting its broad installer behavior into an explicit, scoped repair transaction. Doctor must never run installers or overwrite frameworks itself. Do not mix private frameworks from arbitrary Xcode builds to satisfy receipt checks.
 
 ### 7.5 Trust, process, and network boundaries
 
@@ -520,7 +528,7 @@ Durations are indicative engineering estimates, not commitments. Each phase ends
 
 - Create `cmd/blackburn`, `internal/config`, `internal/session`, `internal/providers`, `internal/resources`, and versioned protocol schemas.
 - Implement profile parsing/validation, alias normalization, precedence, effective config reporting, legacy env migration, and stable JSON/error output.
-- Wrap existing macbox, mac-sim, xcross, prewarm, and read-only audit operations; preserve current working tree fixes and provider semantics.
+- Use the native VM engine, simulator pool, xcross, prewarm, and read-only audit operations; preserve current working tree fixes and provider semantics.
 - Add endpoint/device leases, operation locking/journal, idempotent up/status/down, staged readiness, and explicit force-stop separation.
 - Implement doctor compatibility manifests, architecture checks, disk/memory admission, watchdog alerts, and endpoint-specific prewarm.
 - Ship hybrid inventory/SSH staging with explicit remote video capabilities and no local VM allocation.
@@ -623,24 +631,25 @@ A diagnostic bundle includes sanitized effective configuration, pins, operation 
 
 The initial production kit is complete when headless, stream, studio, and hybrid have reproducible setup, truthful capability reporting, persistent session ownership, lifecycle-safe viewers, tested compatibility guards, bounded recovery, and an F5 workflow for the certified Flutter target matrix. Direct mode may ship as a clearly gated experimental provider. A mode is not certified merely because it boots or takes a screenshot.
 
-## 13. Repository implementation map and supporting evidence
+## 13. Current implementation map
 
-| Existing artifact | Planned use |
+| Artifact | Current role |
 | --- | --- |
-| [blackburn-macbox.sh](../scripts/blackburn-macbox.sh) | Compatibility wrapper during CLI migration; existing setup/build/run flow |
-| [macbox CLI](../macbox/macbox) | Provider lifecycle adapter, restart behavior, render-node/socket/port wiring |
-| [stream-up.sh](../macbox/container/stream-up.sh) | Extract independent capture/encoder units; preserve known transport behavior |
-| [display-up.sh](../macbox/container/display-up.sh) | Separate private compositor lifetime from encoder/view lifetime |
-| [Metal prewarm](../scripts/blackburn-prewarm-metal.sh) | Endpoint-aware bounded prewarm barrier |
-| [Performance audit](../scripts/blackburn-performance-audit.sh) | Doctor/diagnostic inventory, adapted to structured output |
-| [Xcode repair](../scripts/repair-macbox-xcode.sh) | Evidence for slice-aware package repair; refactor before product automation |
-| [xcross simulator launcher](../xcross/packages/xcross/lib/src/composition/simulator/simctl_simulator_launcher.dart) | Build/deploy/service-forwarding/reload owner; audit working tree DAP emission |
-| [xcross DAP](../xcross/packages/xcross/lib/src/shared/dap/xcross_dap.dart) | IDE protocol integration and authenticated service connection |
-| [mac-sim](../macbox/sims/bin/mac-sim) | Existing simulator pool/claim behavior to adapt behind leases |
-| [GPU patches](../macbox/patches/README.md) | Lock compatible patch set and preserve ordering/Flutter fixes |
-| [Operational manual](BLACKBURN_IOS_DEVELOPMENT_MANUAL.md) | Baseline commands, recorded incidents, compatibility and measurement caveats |
-| [Headless architecture](../reports/Headless%20macbox%20and%20IDE%20integration.md) | Offscreen rendering, window realization, viewer decoupling, DAP research |
-| [Meteor Lake performance](../reports/Macbox%20Meteor%20Lake%20performance.md) | CPU/GPU/simulator tuning and reference benchmark limits |
-| [Signing and Xcode configuration](../reports/Apple%20signing%20keychain%20and%20xcode%20config%20without%20GUI.md) | CLI-first provisioning, credential, signing, and project configuration boundaries |
+| [Native VM engine architecture](NATIVE_VM_ENGINE_ARCHITECTURE.md) | Runtime ownership, build inputs, lifecycle, and storage |
+| [Blackburn CLI reference](BLACKBURN_CLI.md) | Implemented command syntax, configuration, and environment |
+| [Development manual](BLACKBURN_IOS_DEVELOPMENT_MANUAL.md) | Host setup, guest creation, xcross, simulator, and migration runbook |
+| [xcross simulator guide](BLACKBURN_XCROSS_GUIDE.md) | Linux build and Blackburn guest simulator workflow |
+| [Laptop optimization and packaging](BLACKBURN_LAPTOP_OPTIMIZATION_AND_PACKAGING.md) | Host hardware, resource sizing, migration, and appliance transfer |
+| [VM engine](../internal/vm) | Native QEMU build, VM creation, lifecycle, QMP, and migration |
+| [Simulator pool](../internal/simpool) | Remote simulator allocation and per-project leases |
+| [Guest provisioning](../internal/guest) | Embedded guest helper and SSH operations |
+| [Runtime container](../runtime/container/Dockerfile) | Optional slim container environment |
+| [Runtime patch set](../runtime/patches/README.md) | Blackburn-owned changes applied to pinned upstream source |
+| [Simulator helper](../scripts/blackburn-sim.sh) | SDK extraction and xcross simulator convenience commands |
+| [Prewarm helper](../scripts/blackburn-prewarm-metal.sh) | Guest simulator GPU prewarm check |
+| [Xcode repair helper](../scripts/blackburn-repair-xcode.sh) | Explicit guest Xcode repair procedure |
+| [Master iOS skill](../.agents/skills/blackburn-ios-development/SKILL.md) | Current skill routing and general runbook |
 
-This document authorizes no implementation-side VM restart, package repair, device deletion, or host configuration change by itself. Those operations belong to the future CLI's explicit lifecycle and repair commands; drafting this plan changes only documentation.
+The current source and CLI references take precedence over this earlier proposal.
+This document itself does not authorize a VM restart, guest repair, device
+deletion, or host configuration change.

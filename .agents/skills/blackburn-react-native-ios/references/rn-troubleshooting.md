@@ -6,7 +6,7 @@
   ```bash
   blackburn rn metro status --dir=/path/to/app --json
   curl -fsS http://127.0.0.1:8101/status
-  ssh macbox "curl -fsS http://127.0.0.1:8101/status"
+  ssh blackburn "curl -fsS http://127.0.0.1:8101/status"
   ```
 - **Restart cleanly with fresh cache**:
   ```bash
@@ -24,7 +24,7 @@
   ```
 
 ## 3. `expo-go` Variant Fails on Bare React Native
-- `blackburn rn run --variant=expo-go` and `MODE=go mac-sim run` require `"expo"` in `package.json`.
+- `blackburn rn run --variant=expo-go` and `blackburn rn run --variant=expo-go` require `"expo"` in `package.json`.
 - For bare React Native (`Flavor: "bare-rn"`), use `--variant=debug` or `--variant=release`.
 
 ## 4. Expo Managed `ios/` Changes Not Picked Up
@@ -36,7 +36,7 @@
 
 ## 5. Stale Dependency Cache on Guest
 - `internal/rn/pipeline.go` caches SHA-256 of `<lockfile> + package.json` in `~/.blackburn/workspaces/<projectKey>/.blackburn-deps.sum` to skip redundant `npm ci` / `bun install` / `yarn` / `pnpm` runs.
-- Remember to keep your Linux lockfile in sync if you edit `package.json`, or run `mac-sim clean` to clear the remote build workspace if needed.
+- Keep your Linux lockfile in sync after package.json changes. To regenerate the remote iOS project, rerun blackburn rn prebuild --clean.
 
 ## 6. CocoaPods Locale or Ruby Path Errors
 - CocoaPods requires UTF-8 (`LANG=en_US.UTF-8`) and Blackburn's portable Ruby (`~/.local/portable-ruby/current/bin`).

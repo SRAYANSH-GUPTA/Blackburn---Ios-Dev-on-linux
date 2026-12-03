@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"blackburn/internal/config"
+	"blackburn/internal/guest"
 )
 
 type Runner func(ctx context.Context, args, env []string) (string, error)
@@ -93,10 +94,13 @@ type SyncPlan struct {
 	Executed      []string   `json:"executed"`
 }
 
-const guestEnv = `export PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/3.4.0/bin:$HOME/.macbox/bin:/usr/local/bin:$PATH"; export LANG="${LANG:-en_US.UTF-8}"; `
+const guestEnv = `export PATH="$HOME/.local/portable-ruby/current/bin:$HOME/.local/share/gem/ruby/3.4.0/bin:$HOME/.blackburn/bin:/usr/local/bin:$PATH"; export LANG="${LANG:-en_US.UTF-8}"; `
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 func validateEndpoint(ep config.Endpoint) error {
+	if !ep.IsMacHost() {
+		return fmt.Errorf("operation requires a macOS endpoint")
+	}
 	if ep.SSH == "" || strings.HasPrefix(ep.SSH, "-") || strings.ContainsAny(ep.SSH, " \t\r\n\x00") {
 		return fmt.Errorf("invalid SSH endpoint %q", ep.SSH)
 	}
@@ -111,6 +115,10 @@ func (m *Manager) run(ctx context.Context, args []string) (string, error) {
 	cmd.Env = env
 	b, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(b)), err
+}
+func (m *Manager) provisioner() guest.Provisioner {
+	env := append(os.Environ(), m.Env...)
+	return guest.Provisioner{Run: guest.Runner(m.Run), Env: env}
 }
 func ssh(ep config.Endpoint, cmd string) []string {
 	return []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ep.SSH, guestEnv + cmd}
@@ -360,9 +368,10 @@ func (m *Manager) Sync(ctx context.Context, ep config.Endpoint, opts SyncOptions
 		return p, err
 	}
 	add := func(name, desc string, args []string) { p.Steps = append(p.Steps, SyncStep{name, args, desc}) }
-	add("prepare", "Create guest staging directory", ssh(ep, "mkdir -p ~/.macbox/downloads"))
-	var localFiles []string
+	add("prepare", "Create Blackburn guest downloads directory", ssh(ep, "mkdir -p ~/.blackburn/downloads"))
+	provisioner := m.provisioner()
 	staged := make([]string, 2)
+	localFiles := make([]string, 2)
 	for i, f := range []string{opts.XcodeXIP, opts.RuntimeDMG} {
 		if f == "" {
 			continue
@@ -385,35 +394,47 @@ func (m *Manager) Sync(ctx context.Context, ep config.Endpoint, opts SyncOptions
 		if strings.ContainsAny(f, "\r\n\x00") {
 			return p, fmt.Errorf("invalid staging path")
 		}
-		localFiles = append(localFiles, f)
-		staged[i] = "~/.macbox/downloads/" + quote(filepath.Base(f))
-		p.StagedFiles = append(p.StagedFiles, "~/.macbox/downloads/"+filepath.Base(f))
-		add([]string{"stage_xcode", "stage_runtime"}[i], "Stage "+filepath.Base(f)+" outside macOS TCC folders", []string{"rsync", "-av", "--", f, ep.SSH + ":~/.macbox/downloads/"})
+		stage, err := provisioner.StagePlan(ep, f)
+		if err != nil {
+			return p, err
+		}
+		localFiles[i], staged[i] = f, stage.RemotePath
+		p.StagedFiles = append(p.StagedFiles, stage.RemotePath)
+		add([]string{"stage_xcode", "stage_runtime"}[i], "Stage "+filepath.Base(f)+" outside macOS protected folders", stage.Commands[1])
 	}
-	add("sync_guest", "Sync guest provisioning scripts", []string{"rsync", "-az", "--", filepath.Join(m.Root, "macbox", "guest") + string(filepath.Separator), ep.SSH + ":~/.macbox/"})
-	guest := func(name, cmd string) { add(name, "macbox-guest "+cmd, ssh(ep, "~/.macbox/macbox-guest "+cmd)) }
+	add("sync_guest", "Deploy embedded Blackburn guest helper", ssh(ep, "install embedded Blackburn guest helper"))
+	guestStep := func(name string, args ...string) {
+		parts := make([]string, len(args))
+		for i, arg := range args {
+			parts[i] = quote(arg)
+		}
+		add(name, "Run Blackburn guest helper "+strings.Join(args, " "), ssh(ep, `"$HOME/.blackburn/blackburn-guest" `+strings.Join(parts, " ")))
+	}
 	if opts.Tools {
-		guest("tools", "tools")
+		guestStep("tools", "tools")
 	}
 	if opts.AppleTools {
-		guest("apple-tools", "apple-tools")
+		guestStep("apple-tools", "apple-tools")
 	}
 	if staged[0] != "" {
-		guest("xcode", "xcode "+staged[0])
+		guestStep("xcode", "xcode", staged[0])
 	}
 	if staged[1] != "" {
-		guest("runtime", "runtime "+staged[1])
+		guestStep("runtime", "runtime", staged[1])
 	} else if opts.DownloadRuntime {
-		guest("runtime", "runtime")
+		guestStep("runtime", "runtime")
 	}
 	if opts.Pool {
-		guest("pool", "pool create")
+		guestStep("pool", "pool", "create")
 	}
 	if opts.DryRun {
 		return p, nil
 	}
 	// Validate every input before starting any transfers or guest mutations.
 	for _, f := range localFiles {
+		if f == "" {
+			continue
+		}
 		info, err := os.Stat(f)
 		if err != nil {
 			return p, err
@@ -422,10 +443,44 @@ func (m *Manager) Sync(ctx context.Context, ep config.Endpoint, opts SyncOptions
 			return p, fmt.Errorf("staging source is not a regular file: %s", f)
 		}
 	}
-	for _, step := range p.Steps {
-		out, err := m.run(ctx, step.Command)
-		if err != nil {
-			return p, fmt.Errorf("%s: %w: %s", step.Name, err, out)
+	if out, err := m.run(ctx, p.Steps[0].Command); err != nil {
+		return p, fmt.Errorf("prepare: %w: %s", err, out)
+	}
+	p.Executed = append(p.Executed, "prepare")
+	for i, local := range localFiles {
+		if local == "" {
+			continue
+		}
+		if _, err := provisioner.StageFile(ctx, ep, local); err != nil {
+			return p, fmt.Errorf("%s: %w", p.Steps[1+i].Name, err)
+		}
+		p.Executed = append(p.Executed, p.Steps[1+i].Name)
+	}
+	if err := provisioner.Deploy(ctx, ep); err != nil {
+		return p, fmt.Errorf("sync_guest: %w", err)
+	}
+	p.Executed = append(p.Executed, "sync_guest")
+	stepIndex := 1 + len(p.StagedFiles) + 1
+	for _, step := range p.Steps[stepIndex:] {
+		var command []string
+		switch step.Name {
+		case "tools":
+			command = []string{"tools"}
+		case "apple-tools":
+			command = []string{"apple-tools"}
+		case "xcode":
+			command = []string{"xcode", staged[0]}
+		case "runtime":
+			if staged[1] != "" {
+				command = []string{"runtime", staged[1]}
+			} else {
+				command = []string{"runtime"}
+			}
+		case "pool":
+			command = []string{"pool", "create"}
+		}
+		if _, err := provisioner.RunGuest(ctx, ep, command...); err != nil {
+			return p, fmt.Errorf("%s: %w", step.Name, err)
 		}
 		p.Executed = append(p.Executed, step.Name)
 	}
@@ -433,23 +488,15 @@ func (m *Manager) Sync(ctx context.Context, ep config.Endpoint, opts SyncOptions
 }
 
 func (m *Manager) Repair(ctx context.Context, ep config.Endpoint, dryRun bool) ([]string, error) {
-	commands := []string{
-		`test "$(defaults read /Library/Preferences/.GlobalPreferences METAL_ERROR_MODE 2>/dev/null)" = 5 || sudo -n defaults write /Library/Preferences/.GlobalPreferences METAL_ERROR_MODE -int 5`,
-		`test "$(defaults read NSGlobalDomain METAL_ERROR_MODE 2>/dev/null)" = 5 || defaults write NSGlobalDomain METAL_ERROR_MODE -int 5`,
-		"sudo -n DevToolsSecurity -enable",
-		"xcodebuild -checkFirstLaunchStatus || sudo -n xcodebuild -runFirstLaunch",
-		"if [ -f ~/.macbox/macbox-guest ]; then /bin/bash ~/.macbox/macbox-guest base; fi",
-	}
+	commands := []string{"blackburn-guest base (METAL_ERROR_MODE, DevToolsSecurity, first launch)"}
 	if err := validateEndpoint(ep); err != nil {
 		return commands, err
 	}
 	if dryRun {
 		return commands, nil
 	}
-	for _, cmd := range commands {
-		if out, err := m.guest(ctx, ep, cmd); err != nil {
-			return commands, fmt.Errorf("repair %s: %w: %s", cmd, err, out)
-		}
+	if _, err := m.provisioner().RunGuest(ctx, ep, "base"); err != nil {
+		return commands, fmt.Errorf("repair guest base: %w", err)
 	}
 	return commands, nil
 }

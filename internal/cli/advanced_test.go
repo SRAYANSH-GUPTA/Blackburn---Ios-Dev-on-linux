@@ -538,7 +538,7 @@ func TestPreviewSessionHotReloadTransitions(t *testing.T) {
 		}
 		return "", nil
 	}
-	session, err := newPreviewSession(a, dir, config.Endpoint{SSH: "macbox", Architecture: "x86_64"}, xcodefree.BuildOptions{UDID: "SIM"}, true)
+	session, err := newPreviewSession(a, dir, config.Endpoint{SSH: "blackburn", Architecture: "x86_64"}, xcodefree.BuildOptions{UDID: "SIM"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestPreviewRuntimeFailureDegrades(t *testing.T) {
 		}
 		return "ok", nil
 	}
-	s, err := newPreviewSession(a, dir, config.Endpoint{SSH: "macbox"}, xcodefree.BuildOptions{UDID: "SIM"}, true)
+	s, err := newPreviewSession(a, dir, config.Endpoint{SSH: "blackburn"}, xcodefree.BuildOptions{UDID: "SIM"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +643,7 @@ func TestPreviewRuntimeFailureDegrades(t *testing.T) {
 func TestPreviewSessionNestedWorkspace(t *testing.T) {
 	dir := nativeFixture(t)
 	a, _, _ := testApp(t)
-	s, err := newPreviewSession(a, filepath.Dir(dir), config.Endpoint{SSH: "macbox"}, xcodefree.BuildOptions{}, false)
+	s, err := newPreviewSession(a, filepath.Dir(dir), config.Endpoint{SSH: "blackburn"}, xcodefree.BuildOptions{}, false)
 	if err != nil || s.dir != dir {
 		t.Fatal(s, err)
 	}
@@ -653,7 +653,7 @@ func TestPreviewSessionNestedWorkspace(t *testing.T) {
 	}
 	bundle := filepath.Join(t.TempDir(), "Wrapper", "App.swiftpm")
 	advancedFile(t, bundle, "Package.swift", []byte("import PackageDescription\nlet package = Package(name: \"App\")"))
-	s, err = newPreviewSession(a, filepath.Dir(bundle), config.Endpoint{SSH: "macbox"}, xcodefree.BuildOptions{}, false)
+	s, err = newPreviewSession(a, filepath.Dir(bundle), config.Endpoint{SSH: "blackburn"}, xcodefree.BuildOptions{}, false)
 	if err != nil || s.dir != bundle || !strings.HasSuffix(s.workspace, "/App.swiftpm") {
 		t.Fatal(s, err)
 	}

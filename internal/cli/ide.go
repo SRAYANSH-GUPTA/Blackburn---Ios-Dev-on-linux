@@ -112,7 +112,7 @@ func (a *App) ide(c config.Config, args []string) error {
 		}
 		return nil
 	}
-	// mac-sim uses the working directory for checkout ownership. Run f5's
+	// The simulator pool uses the project directory for checkout ownership. Run f5's
 	// subprocesses in the requested project without changing the process cwd.
 	originalRun := a.Run
 	a.Run = func(ctx context.Context, argv, env []string) (string, error) {

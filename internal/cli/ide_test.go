@@ -106,7 +106,7 @@ func TestIDEF5Readiness(t *testing.T) {
 			found := false
 			for _, call := range *calls {
 				found = found || strings.Contains(strings.Join(call, " "), "bootstatus 'SIM-1' -b")
-				if mode == "hybrid" && call[0] != "ssh" && !strings.Contains(call[0], "mac-sim") {
+				if mode == "hybrid" && call[0] != "ssh" {
 					t.Fatal("hybrid used local provider", call)
 				}
 			}

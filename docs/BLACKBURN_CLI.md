@@ -1,236 +1,178 @@
 # Blackburn CLI
 
-The Go control plane wraps the existing macbox and mac-sim installation. It does
-not download Xcode, create a VM, install packages, or start services during setup.
-Go 1.23+, Bash, flock, Docker, SSH, and the existing provider installation are required.
+The Go CLI owns the clean-room Blackburn VM and simulator runtime. The runtime
+implementation is in internal/vm, internal/simpool, and internal/guest. See
+[NATIVE_VM_ENGINE_ARCHITECTURE.md](NATIVE_VM_ENGINE_ARCHITECTURE.md) for engine
+boundaries and this reference for the command contract.
 
-```bash
-mkdir -p ~/.local/bin
-ln -s /absolute/path/to/Blackburn/bin/blackburn ~/.local/bin/blackburn
-blackburn --help
-blackburn mode list
-blackburn mode set agent
-blackburn doctor --json
-blackburn up --mode=headless
+## Runtime, configuration, and paths
+
+The default config file is ~/.config/blackburn/config.toml (or
+XDG_CONFIG_HOME/blackburn/config.toml). The VM-related top-level settings are:
+
+| Key | Values or behavior |
+| --- | --- |
+| runtime | host (default) or container |
+| vm_name | Local VM name; defaults to mac |
+| data_dir | Optional absolute Blackburn data root |
+
+The default data root is ~/.local/share/blackburn. With default paths, VM files
+live in ~/.local/share/blackburn/reims/vms/<name>. Runtime sources, installed
+binaries, logs, and run state are also stored below the selected data directory.
+
+The host runtime runs QEMU directly on Linux without Docker. The optional
+container runtime uses runtime/container/Dockerfile. Select runtime = "container"
+in config or set BLACKBURN_RUNTIME=container. Set BLACKBURN_CONTAINER_BIN to
+choose the container command (default docker), BLACKBURN_CONTAINER to choose the
+image/container name (default blackburn-vm), and BLACKBURN_RENDER_NODE to select
+the render node (default /dev/dri/renderD128). The direct-process setting BLACKBURN_NVIDIA enables NVIDIA
+container GPU passthrough when set to 1 or true.
+
+The config path can be overridden with BLACKBURN_CONFIG. Session/operation state
+defaults to XDG_STATE_HOME/blackburn (or ~/.local/state/blackburn) and can be
+overridden with BLACKBURN_STATE_DIR. BLACKBURN_TIMEOUT sets the long build
+timeout. XDG_DATA_HOME and XDG_CONFIG_HOME use their normal Linux meanings.
+
+### BLACKBURN environment settings
+
+The default literal environment file is ~/.config/blackburn/env; set
+BLACKBURN_ENV to another path. This file is not sourced as shell code, and
+process environment values take precedence. The file loader accepts these
+settings:
+
+| Setting | Meaning |
+| --- | --- |
+| BLACKBURN_ENV | Path to the literal settings file |
+| BLACKBURN_DATA_DIR | Override the data root |
+| BLACKBURN_VM | Override the selected VM name |
+| BLACKBURN_RUNTIME | Select host or container |
+| BLACKBURN_RENDER_NODE | Select the Vulkan render node |
+| BLACKBURN_CONTAINER_BIN | Select Docker/Podman-compatible executable |
+| BLACKBURN_CONTAINER | Select container/image name |
+| BLACKBURN_SSH_HOST | Guest SSH alias used by Blackburn tools |
+| BLACKBURN_SIM_STATE_DIR | Simulator lease state directory |
+
+Additional process-environment overrides include BLACKBURN_MODE,
+BLACKBURN_PROFILES_<MODE>_<FIELD>, BLACKBURN_ENDPOINTS_<NAME>_<FIELD>,
+BLACKBURN_GUEST_MEMORY_MIB, BLACKBURN_VCPUS, BLACKBURN_SSH_ALIAS,
+BLACKBURN_CONFIG, BLACKBURN_STATE_DIR, and BLACKBURN_TIMEOUT. The profile and
+endpoint overrides use the TOML scalar field names in uppercase.
+
+Use config show --effective to inspect merged configuration. Use config get KEY,
+config set KEY VALUE, config validate, and config show to read, update, validate,
+or print the TOML file. Configuration uses schema version 1. Modes are headless,
+studio, hybrid, and direct; aliases agent, local, and remote normalize to
+headless, studio, and hybrid.
+
+## Native VM commands
+
+~~~text
+blackburn vm build [--upstream] [--container-image]
+blackburn vm create [--name=NAME] [--disk=SIZE] [--start]
+blackburn vm migrate [--source=DIR] [--destination=DIR] [--dry-run] [--copy] [--force]
+blackburn vm gpus
+blackburn vm next
+blackburn vm ssh-bootstrap
+blackburn vm qmp <status|powerdown|screendump PATH|send-key [--hold-ms=MS] KEY...>
+~~~
+
+| Command | Flags and behavior |
+| --- | --- |
+| vm build | --upstream skips Blackburn patches. --container-image builds the optional container image; runtime = container also builds it. Fetches pinned external runtime sources and compiles Reims/QEMU locally. |
+| vm create | --name defaults to vm_name; --disk passes a disk size to reims-ctl; --start starts after creating. Requires an active local VM profile. |
+| vm migrate | --source defaults to the legacy per-user data directory; --destination defaults to data_dir. --dry-run prints planned actions without writes. --copy retains the source. --force retains a conflicting destination as backup. Legacy VM must be stopped. |
+| vm gpus | Lists detected Vulkan/GPU device records. Takes no flags. |
+| vm next | Prints the next unused VM name and a create command. Takes no flags. |
+| vm ssh-bootstrap | Creates the host-side Blackburn SSH key/config for Host blackburn. Takes no flags. |
+| vm qmp status | Queries QMP status for the configured VM. |
+| vm qmp powerdown | Requests guest powerdown through QMP. |
+| vm qmp screendump PATH | Writes a QEMU screenshot to PATH. |
+| vm qmp send-key | Accepts one or more QEMU key names and --hold-ms in the inclusive range 0–60000; default is 100 ms. |
+
+blackburn vm build downloads or updates the pinned external build inputs
+reims-vgpu, qemu-reims-vgpu, and reims-util. metal2vulkan is pinned by the
+upstream Reims dependency. These sources are not vendored in this repository.
+The pinned source versions are recorded in internal/vm/versions.go and
+THIRD_PARTY_LICENSES.md.
+
+The legacy migration defaults to ~/.local/share/macbox as its source when
+--source is omitted. It discovers VM configurations, refuses running/paused
+instances, sanitizes migrated VM settings, updates the Blackburn config and VM
+registration, copies SSH credentials, and writes the Host blackburn SSH entry.
+Review the actions first:
+
+~~~bash
+blackburn vm migrate --dry-run
+blackburn vm migrate
+~~~
+
+Configuration loading normalizes endpoint provider = "macbox" to "blackburn".
+The config setter does the same, and saved session provider values are normalized
+when session state is read. Existing data is not moved or deleted by this
+normalization; use vm migrate to transfer legacy VM data.
+
+## Runtime initialization and lifecycle
+
+~~~bash
+blackburn init [--auto]
+blackburn doctor [--mode=PRESET] [--json]
+blackburn status [--json]
+blackburn up [--mode=PRESET] [--wait=simulator]
+blackburn down [--timeout=120s]
+~~~
+
+init probes x86_64 Linux/KVM, /dev/udmabuf, host memory, supported PCI GPUs,
+Vulkan, and the selected runtime. It writes optimized local profiles and
+prepares the workspace; --auto skips the confirmation prompt. It does not
+install host packages, macOS, or Xcode.
+
+Local hardware support requires Linux kernel 7.2 or later, accessible /dev/kvm
+and /dev/udmabuf, and a supported Vulkan stack. The host probe recognizes Intel
+PCI vendor 0x8086 with ANV, AMD 0x1002 with RADV, and NVIDIA 0x10de with NVIDIA
+Vulkan. Host-native runtime is the default and has no Docker overhead. Container
+mode requires the selected Docker/Podman-compatible executable.
+
+up selects one of four modes: headless, studio, hybrid, or direct. headless is
+the automation preset; studio enables Native Wayland presentation; hybrid uses
+a configured remote Mac endpoint; direct is experimental and currently
+unavailable. --wait=simulator waits for simulator readiness after VM startup.
+down requests graceful shutdown and accepts a positive --timeout duration.
+
+## Simulator and viewer commands
+
+~~~bash
 blackburn sim up
-blackburn sim install ./build/ios/iphonesimulator/Runner.app
+blackburn sim status
+blackburn sim install /path/to/App.app
 blackburn sim run com.example.app
-blackburn sim shot ./screen.png
-blackburn status --json
+blackburn sim shot /path/to/screenshot.png
 blackburn sim down
-blackburn down --timeout=120s
-```
-
-The checkout launcher builds a cached binary under `$XDG_CACHE_HOME/blackburn`
-(default `~/.cache/blackburn`), rebuilding when Go inputs change. It resolves
-symlinks and preserves the caller's working directory for mac-sim checkout claims.
-Alternatively, `go build -o bin/blackburn-cli ./cmd/blackburn` produces a standalone
-binary; set `BLACKBURN_ROOT` to the checkout when installing that binary elsewhere.
-
-## Profiles and configuration
-
-| Preset | Alias | Guest MiB | vCPUs | Presentation |
-| --- | --- | ---: | ---: | --- |
-| headless | agent | 5120 | 4 | Offscreen; no host compositor |
-| studio | local | 8192 | 8 | Native Wayland desktop |
-| hybrid | remote | 0 locally | 0 locally | SSH endpoint; remote video unconfigured |
-| direct | | 2048 experimental | 2 experimental | Provider unavailable; fails before launch |
-
-`mode set` changes only the saved default. `up --mode=...` never rewrites it.
-An incompatible or unmanaged running VM returns `RESTART_REQUIRED` (exit 6).
-Stop it explicitly before applying new resources. No automatic restart or forced
-shutdown occurs. After observing QEMU stopped, `down` retires the container so the
-next launch applies the selected Wayland socket mounts. Repeated compatible `up` reuses the VM and verifies its prewarm
-barrier, including retrying a previously failed prewarm.
-
-Configuration defaults are supplied in memory; the first `mode set` or `config set`
-writes `${XDG_CONFIG_HOME:-~/.config}/blackburn/config.toml` atomically with mode 0600.
-Unknown keys, schema versions, modes, resource values, and endpoint architectures
-fail before provider mutation. A partial profile table inherits its omitted defaults.
-
-```bash
-blackburn config show
-blackburn config show --effective
-blackburn config get profiles.headless.guest_memory_mib
-blackburn config set profiles.headless.guest_memory_mib 4096
-blackburn config set endpoints.lan_mac.ssh_alias my-mac
-blackburn config set endpoints.lan_mac.architecture arm64
-blackburn config validate
-```
-
-Precedence: built-in defaults → user TOML → environment → command flags.
-Project configuration is not loaded in this implementation. Supported overrides:
-
-- `BLACKBURN_CONFIG`: alternate TOML path.
-- `BLACKBURN_STATE_DIR`: alternate session/lock/prewarm directory.
-- `BLACKBURN_MODE`: default selection; `up --mode` takes precedence.
-- `BLACKBURN_GUEST_MEMORY_MIB`, `BLACKBURN_VCPUS`: selected profile resources.
-- `BLACKBURN_SSH_ALIAS`: selected endpoint's SSH alias.
-- `BLACKBURN_PROFILES_HEADLESS_GUEST_MEMORY_MIB` and equivalent
-  `BLACKBURN_PROFILES_<CANONICAL_MODE>_<FIELD>` overrides for every profile scalar.
-- `BLACKBURN_ENDPOINTS_LOCAL_SSH_ALIAS` and equivalent endpoint scalar overrides.
-- `BLACKBURN_ROOT`: provider script checkout for an installed compiled binary.
-
-User provider settings are read as literal assignments from `MACBOX_CONFIG`, or
-`~/.config/macbox/blackburn.env` when present, then `macbox.env`. Shell substitutions
-are rejected; no shell is used to parse them. Existing environment `MACBOX_*`
-values take precedence. Existing legacy files are preserved; onboarding creates only a missing minimal
-provider config. The provider continues to own
-its existing configuration format; this is a reversible bridge, not a migration
-command. `MACBOX_HOME`, `MACBOX_CONTAINER`, `MACBOX_VM`, `MACBOX_DOCKER`,
-`MACBOX_RENDER_NODE`, and SSH configuration retain their provider meaning.
-
-## Lifecycle, diagnostics, and simulator behavior
-
-Cold local starts require available host memory (`MemAvailable`) of guest allocation +
-2 GiB headroom (1 GiB runtime allowance + 1 GiB host reserve). Settings are applied only after observing the VM
-stopped. The previous `vm.toml` is retained as `vm.toml.blackburn-backup`.
-CPU count, memory, display resolution, QEMU offscreen display, and persistent
-`REIMS_VGPU_WINDOW` are updated without replacing other provider flags.
-The local preset requires the invoking user's Wayland socket and never requests sudo.
-
-Session state, prewarm stamps, and the nonblocking operation lock live under
-`${XDG_STATE_HOME:-~/.local/state}/blackburn`. One active endpoint session is
-supported per user/state directory. A second endpoint is refused until the first
-session is released. Local simulator operations share the existing mac-sim claim
-registry; remote endpoints use separate claim directories. Commands retain the
-leased UDID when wrapping mac-sim, and `sim run` invokes `simctl launch` for that
-explicit UDID rather than invoking mac-sim's Expo build command.
-
-The Metal guard hashes the local VM plugin, verifies its signature through
-`blackburn-prewarm-metal.sh`, and enumerates devices before Metal-dependent work.
-Successful verification is cached by SSH endpoint, guest boot identity, and plugin
-hash. Reboot or plugin changes invalidate the stamp. A failed guard blocks boot,
-install, screenshot, and launch. Physical remote Macs use an endpoint-specific
-CoreSimulator readiness probe; they do not require Apple's paravirtual GPU plugin.
-Status and shutdown operations do not run the guard.
-
-`sim install` checks Mach-O CPU slices and iOS Simulator platform load commands
-before copying a local `.app`; device builds and incompatible slices are rejected.
-Run commands from the app checkout to share mac-sim's existing checkout claim.
-`sim up` prints its UDID. Interactive local modes open Simulator.app; hybrid never
-quits another user's Simulator.app or starts local QEMU. Hybrid `down` releases
-its leased simulator and leaves the shared Mac running.
-
-`status --json` emits a schema-versioned object containing desired/running mode,
-observed VM state, stage, leased and observed active simulator, booted inventory,
-viewer intent/transport, host available memory, and QEMU RSS where observable.
-Unobservable memory is null. Viewer attachment is explicitly unverified.
-`doctor --json` emits one object with `ok` and per-check diagnostics, returning 3
-on unmet prerequisites. Local checks cover read/write KVM/render access, Vulkan
-ICD discovery via `vulkaninfo`, Docker/container, SSH architecture, selected Xcode,
-simctl, SDK inventory, and runtime inventory. Doctor does not install or repair.
-
-Exit classes: 0 success, 2 arguments/config, 3 unmet prerequisite/unsupported
-capability, 4 resource conflict/admission, 5 provider operation failure, and 6
-restart required. JSON errors carry `schema_version`, `error.code`, and
-`error.message`; provider logs stay on stderr for structured commands.
-
-## Validation and current boundaries
-
-```bash
-go test -race ./...
-go vet ./...
-bash -n bin/blackburn scripts/blackburn-prewarm-metal.sh macbox/macbox \
-  macbox/sims/bin/mac-sim macbox/sims/bin/mac-sim-remote
-```
-
-Tests use temporary configuration/state and injected provider responses, including
-architecture fixtures, readiness failures, locking, mode conflicts, cold-start
-settings, and hybrid isolation. They do not restart the workstation's real VM.
-
-This entrypoint is the first CLI/profile slice of the larger Phase 1 roadmap.
-The daemon, operation journal, cross-client device lease service, compatibility
-lock certification, disk admission, watchdog, explicit migration command, remote
-video setup, and direct iOS provider remain future work. Existing mac-sim provides
-the simulator pool; this CLI does not provision or certify slim/1x templates.
-Native window-close detach safety and real offscreen rendering/hot-reload
-certification remain the plan's hardware acceptance gates. Doctor inventory alone
-is not proof of toolchain or rendering compatibility. A failed start retains the
-VM disk, settings backup, and last successful session stage for diagnosis; automatic
-rollback/recovery is not implemented. Graceful shutdown timeout always retains the VM.
-
-## Independent viewers (Phase 2)
-
-```bash
 blackburn view list
 blackburn view get
-blackburn view set none
-blackburn view set native --allow-restart
-blackburn view detach
-```
-
-Targets are `none` and `native` (aliases `studio`, `local`).
-`set` changes presentation on the current managed local session and retains its
-memory, vCPU, display resolution, endpoint, and simulator lease. It does not apply
-another mode's resource preset or change the saved default mode. Remote and direct
-providers currently reject viewer control. `get` and `status` read provider state;
-client connection counts and actual delivered frames are not inferred from it.
-
-Detaching keeps QEMU and CoreSimulator alive. Detach and reattach to the existing
-Wayland compositor are live operations. Realizing an offscreen window
-returns `RESTART_REQUIRED` (exit 6) unless `--allow-restart` is supplied. The planner
-also treats memory/vCPU/display changes as restart-only operations.
-
-A restart shuts down the leased simulator and guest gracefully, waits for QEMU to
-stop, applies settings, prewarms Metal, then boots and waits for the same UDID.
-Installed apps and device data persist; app process memory and debugger connections
-are interrupted. Restart completion does not automatically relaunch an app because
-Phase 1 does not record its bundle identifier or own the debugger. Run `sim run`
-and reconnect the debugger as needed. A shutdown timeout retains the VM without
-forced termination. A later startup failure attempts one recovery to the previous
-profile. The operation lock serializes changes; `view-transition.json` records
-previous/desired state, restart reasons, completion, and rollback errors. Failed
-operations retain this record for diagnosis. An interrupted CLI is not automatically
-replayed by a daemon in this synchronous implementation.
-
-Native presentation requires the patched Reims and QEMU build (`macbox build`),
-which installs a `detach-v1` capability marker. Older builds are rejected before
-native startup. The running VM's capability is recorded separately so replacing
-`qemu/current` cannot certify an already-running older process. Under the detach
-policy, native close releases input, disables presentation through renderer
-visibility, and hides the SDL window on its UI thread. It retains the surface and
-GPU device. The Apple graphics close callback also suppresses host-UI shutdown.
-Reopening the same native viewer shows that retained window. Compositor loss and
-safe live migration to a different compositor remain hardware validation work.
-
-Validation here covers CLI/provider fault simulations, the executable C shutdown
-callback guard, patch application, and Rust compilation. Native close with a real
-app/debug tunnel, host Wayland loss and graphics
-soak tests require a rebuilt hardware VM before native presentation can be certified. The CLI
-capability marker identifies the patch set; it does not claim hardware certification.
-
-## Native Wayland Simulator and CLI input
-
-```bash
-blackburn up --mode=local --wait=simulator
 blackburn view set native
-blackburn sim up
-```
+blackburn view detach
+~~~
 
-Native Wayland presents the macOS guest and Simulator.app through the invoking user's Wayland socket. Use `headless` for automation without an interactive viewer. Mode changes that require a restart are reported explicitly; stop the incompatible session or use the supported viewer restart flow above.
+simulator operations use the project checkout to maintain a per-project lease.
+install accepts a local .app, validates its Mach-O architecture and iOS Simulator
+platform, stages it to the guest, and installs it. It does not launch the app;
+run launches an installed bundle identifier. shot captures the leased simulator.
+The additional sim operations include touch, tap, key, text, stream, open, push,
+privacy, location, ui, statusbar, addmedia, cert, container, defaults, pbcopy,
+pbpaste, and screenshots. See the simulator power-tools section below for their
+specific flags.
 
-```bash
-blackburn sim stream --udid=UDID --fps=24 --max-width=420 --quality=75 --dry-run --json
-blackburn sim touch 120 240              # logical simulator points
-blackburn sim tap 'label="Save"'         # agent-device selector or snapshot ref
-blackburn sim tap @e1
-blackburn sim key home
-blackburn sim key Enter
-blackburn sim text 'Hello from Linux'
-```
+view values are none and native (aliases studio and local). view set can require
+a restart; --allow-restart explicitly permits it and interrupts the running app
+or debugger. view detach selects none. The view command requires a managed local
+VM session.
 
-These commands require an active Blackburn simulator lease (`sim up`) and the
-repository's `mac-sim` / `mac-sim-remote` agent-device setup on the selected guest
-(`macbox/sims/bin/mac-sim setup`). Input uses that bridge's pinned agent-device
-version (currently 0.21.31), selected UDID, and isolated session. It does not invent
-`simctl touch` or `simctl key` commands. Selectors and snapshot refs follow
-[agent-device's command contract](https://agent-device.dev/docs/commands).
-
-`key` accepts home, enter/return, backspace, tab, or a single character; unsupported multi-character key names are rejected. `touch X Y` performs an agent-device press at nonnegative finite logical coordinates. `tap` accepts one selector/reference; `text` accepts 1–4096 bytes. Interactive input commands do not accept `--json`.
+The guest provisioning helper is deployed at ~/.blackburn/blackburn-guest over
+SSH and can run base, tools, apple-tools, xcode, runtime, pool, and prewarm
+operations. Blackburn also invokes it automatically for guest provisioning and
+Metal prewarm where required.
 
 ## IDE configuration and F5 preflight (Phase 4)
-
 Install the Dart/Flutter VS Code extensions, the Dart SDK, and the simulator-capable
 `xcross` executable on the Linux extension host's PATH. `blackburn` must also be on
 that PATH. VS Code Remote uses the remote Linux extension host's installation.
@@ -269,8 +211,8 @@ routed by xcross to its stock adapter path.
 The pre-launch task invokes `blackburn ide f5` with the configured mode and project
 path. It acquires the CLI operation lock, ensures the VM/profile is compatible,
 checks endpoint architecture, verifies the Metal prewarm barrier, leases/boots the
-simulator through mac-sim, and waits for `simctl bootstatus` on that explicit UDID.
-Provider processes run in the selected project directory so mac-sim's checkout
+simulator through Blackburn simulator pool, and waits for `simctl bootstatus` on that explicit UDID.
+Provider processes run in the selected project directory so Blackburn simulator pool's checkout
 claim resolves correctly. Profile conflicts return the existing resource/restart
 errors; this command never grants restart permission. Direct iOS is rejected.
 Preflight diagnostics go to stderr; `--json` emits one launch-result object.
@@ -340,14 +282,13 @@ blackburn appliance import /downloads/golden.appliance.zst
 blackburn appliance import /downloads/golden.appliance.zst --force
 ```
 
-Onboarding validates Intel amd64 Linux/KVM, Docker and Intel Mesa/ANV Vulkan,
-computes guest memory/vCPU defaults and P-core affinity, and prepares user data
-and missing provider configuration. It requires a stopped VM and retains existing
-endpoint/provider settings. `cpu_set` is a top-level Linux CPU list (empty leaves
-provider/scheduler affinity unchanged). `shader_cache_max_size` accepts `2G` or
-empty and controls the QEMU Mesa disk shader cache. Local launch revalidates saved
-CPU availability and warns on battery power. `init` updates all macbox profiles;
-remote profiles and the selected default mode remain unchanged.
+Onboarding validates x86_64 Linux/KVM, /dev/udmabuf, supported Vulkan, and
+host memory. It computes guest memory/vCPU defaults and CPU affinity, prepares
+the workspace, and installs the bundled xcross launcher. It requires a stopped
+local VM. Local profiles are retuned; remote endpoints and the selected default
+mode are retained. cpu_set is a Linux CPU list; shader_cache_max_size accepts
+2G or empty. Local launch rechecks saved CPU availability and warns on battery.
+
 
 Export gracefully shuts down a managed local VM and retires its container;
 unmanaged/paused/suspended VMs are refused. The default output is
@@ -377,7 +318,7 @@ blackburn toolchain repair [--mode=PRESET] [--dry-run] [--json]
 
 - `status` probes host tools (`bundled_xcross`, `dart`, `flutter`, `node`, `npm`, `yarn`, `pnpm`, `bun`, `rsync`, `ssh`) and guest macOS tools (`uname -m`, `xcode-select -p`, `xcodebuild -version`, Mach-O slices of `xcodebuild`, SDKs, Simulator runtimes, `swiftc`, `node`, portable `ruby`, `pod`, `xcodeproj`, `xcodegen`, `fastlane`, `altool`).
 - `select` verifies `xcodebuild` contains an `x86_64` slice when targeting an `x86_64` guest and returns exit `3` (`INCOMPATIBLE_ARCH`) before switching if pointed at an `arm64`-only Xcode (such as Xcode 27+).
-- `sync` stages local `.xip` and `.dmg` installers into `~/.macbox/downloads/` on the guest (avoiding macOS SSH TCC restrictions on `~/Downloads`) and invokes `macbox-guest` (`tools`, `apple-tools`, `xcode`, `runtime`, `pool create`).
+- `sync` stages local `.xip` and `.dmg` installers into `~/.blackburn/downloads/` on the guest (avoiding macOS SSH TCC restrictions on `~/Downloads`) and invokes `~/.blackburn/blackburn-guest` (`tools`, `apple-tools`, `xcode`, `runtime`, `pool create`).
 
 ### React Native & Expo (`blackburn rn`)
 
@@ -693,11 +634,11 @@ The extension calls the CLI directly; use `blackburn project info --dir=DIR --js
 
 ### 11-skill routing map
 
-All 11 specialized Blackburn skills are installed under `.agents/skills/` (`macbox-ios-development` contains the master routing table while preserving VM/simulator troubleshooting):
+All 11 specialized Blackburn skills are installed under .agents/skills/; blackburn-ios-development contains the master routing table and VM/simulator runbook:
 
 | Skill | When to use | Primary command families (`blackburn …`) |
 | --- | --- | --- |
-| [macbox-ios-development](../.agents/skills/macbox-ios-development/SKILL.md) | VM lifecycle, GPU, simulator and Flutter | `up; sim; view; ide` |
+| [blackburn-ios-development](../.agents/skills/blackburn-ios-development/SKILL.md) | VM lifecycle, GPU, simulator and Flutter | up; sim; view; ide |
 | [blackburn-react-native-ios](../.agents/skills/blackburn-react-native-ios/SKILL.md) | Expo/bare RN and Metro tunnels | `rn info/prebuild/metro/build/run` |
 | [blackburn-native-ios-xcodefree](../.agents/skills/blackburn-native-ios-xcodefree/SKILL.md) | Native scaffolding and settings | `project; build; test; logs` |
 | [blackburn-toolchain-manager](../.agents/skills/blackburn-toolchain-manager/SKILL.md) | Host/guest Xcode, SDKs and runtimes | `toolchain status/sync/select/repair` |

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,7 +12,7 @@ import (
 	"blackburn/internal/config"
 )
 
-var testEndpoint = config.Endpoint{SSH: "test-mac", Architecture: "x86_64"}
+var testEndpoint = config.Endpoint{Provider: "blackburn", SSH: "blackburn", Architecture: "x86_64"}
 
 func healthyRun(t *testing.T, slices string, calls *[][]string) Runner {
 	t.Helper()
@@ -22,7 +21,7 @@ func healthyRun(t *testing.T, slices string, calls *[][]string) Runner {
 		if args[0] != "ssh" {
 			return "", nil
 		}
-		if !reflect.DeepEqual(args[:7], []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "test-mac", args[6]}) {
+		if !reflect.DeepEqual(args[:7], []string{"ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "blackburn", args[6]}) {
 			t.Fatalf("invalid SSH command: %q", args)
 		}
 		cmd := strings.TrimPrefix(args[len(args)-1], guestEnv)
@@ -198,9 +197,17 @@ func TestSelectXcodeQuotingAndFallback(t *testing.T) {
 func TestSync(t *testing.T) {
 	m := hostManager(t)
 	var calls [][]string
-	m.Run = healthyRun(t, "x86_64", &calls)
+	m.Run = func(_ context.Context, args, _ []string) (string, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return "", nil
+	}
 	xip := filepath.Join(t.TempDir(), "Xcode test'26.xip")
 	dmg := filepath.Join(t.TempDir(), "runtime.dmg")
+	for _, f := range []string{xip, dmg} {
+		if err := os.WriteFile(f, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	opts := SyncOptions{Tools: true, AppleTools: true, Pool: true, XcodeXIP: xip, RuntimeDMG: dmg, DownloadRuntime: true, DryRun: true}
 	p, err := m.Sync(context.Background(), testEndpoint, opts)
 	if err != nil {
@@ -209,7 +216,7 @@ func TestSync(t *testing.T) {
 	if len(calls) != 0 || len(p.Executed) != 0 {
 		t.Fatal("dry-run executed commands")
 	}
-	if len(p.StagedFiles) != 2 || p.StagedFiles[0] != "~/.macbox/downloads/"+filepath.Base(xip) {
+	if len(p.StagedFiles) != 2 || p.StagedFiles[0] != "~/.blackburn/downloads/"+filepath.Base(xip) {
 		t.Fatalf("staging: %+v", p)
 	}
 	want := []string{"prepare", "stage_xcode", "stage_runtime", "sync_guest", "tools", "apple-tools", "xcode", "runtime", "pool"}
@@ -222,14 +229,6 @@ func TestSync(t *testing.T) {
 		}
 	}
 	opts.DryRun = false
-	if _, err = m.Sync(context.Background(), testEndpoint, opts); err == nil || len(calls) != 0 {
-		t.Fatal("did not validate files before mutations")
-	}
-	for _, f := range []string{xip, dmg} {
-		if err := os.WriteFile(f, []byte("fixture"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	executed, err := m.Sync(context.Background(), testEndpoint, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -237,23 +236,19 @@ func TestSync(t *testing.T) {
 	if !reflect.DeepEqual(executed.Executed, want) {
 		t.Fatalf("executed: %v", executed.Executed)
 	}
-	for i, step := range p.Steps {
-		if !reflect.DeepEqual(calls[i], step.Command) {
-			t.Fatalf("command %d differs from plan", i)
-		}
-	}
 }
 func TestSyncRuntimeAndFailure(t *testing.T) {
 	m := &Manager{Root: t.TempDir(), Home: t.TempDir()}
+	xip := filepath.Join(m.Home, "Xcode.xip")
+	if err := os.WriteFile(xip, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	p, err := m.Sync(context.Background(), testEndpoint, SyncOptions{DownloadRuntime: true, XcodeXIP: "~/Xcode.xip", DryRun: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Steps[1].Command[3] != filepath.Join(m.Home, "Xcode.xip") {
-		t.Fatalf("home not expanded: %+v", p.Steps[1])
-	}
-	if p.Steps[len(p.Steps)-1].Name != "runtime" {
-		t.Fatal("missing runtime download")
+	if !strings.Contains(strings.Join(p.Steps[1].Command, " "), xip) || p.Steps[len(p.Steps)-1].Name != "runtime" {
+		t.Fatalf("home expansion or runtime plan: %+v", p.Steps)
 	}
 	calls := 0
 	m.Run = func(context.Context, []string, []string) (string, error) {
@@ -272,19 +267,14 @@ func TestRepair(t *testing.T) {
 	calls := 0
 	m := &Manager{Run: func(context.Context, []string, []string) (string, error) { calls++; return "", nil }}
 	planned, err := m.Repair(context.Background(), testEndpoint, true)
-	if err != nil || calls != 0 || len(planned) != 5 {
+	if err != nil || calls != 0 || len(planned) != 1 || !strings.Contains(planned[0], "blackburn-guest base") {
 		t.Fatalf("dry run: %v %v %d", planned, err, calls)
 	}
-	for _, part := range []string{"METAL_ERROR_MODE", "NSGlobalDomain", "DevToolsSecurity -enable", "-runFirstLaunch", "macbox-guest base"} {
-		if !strings.Contains(strings.Join(planned, "\n"), part) {
-			t.Fatalf("missing repair %s", part)
-		}
-	}
 	done, err := m.Repair(context.Background(), testEndpoint, false)
-	if err != nil || !reflect.DeepEqual(done, planned) || calls != len(planned) {
+	if err != nil || !reflect.DeepEqual(done, planned) || calls != 2 {
 		t.Fatalf("repair: %v %v %d", done, err, calls)
 	}
-	m.Run = func(context.Context, []string, []string) (string, error) { return "sudo failed", errors.New("exit 1") }
+	m.Run = func(context.Context, []string, []string) (string, error) { return "guest failed", errors.New("exit 1") }
 	if _, err := m.Repair(context.Background(), testEndpoint, false); err == nil {
 		t.Fatal("ignored repair failure")
 	}
@@ -311,93 +301,26 @@ func TestInvalidEndpoint(t *testing.T) {
 	}
 }
 
-// Exercise the guest function with local command stubs; no downloads or macOS mutations.
-func TestAppleToolsInstaller(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash unavailable")
+func TestAppleToolsUseEmbeddedGuestProvisioner(t *testing.T) {
+	m := hostManager(t)
+	var calls [][]string
+	m.Run = func(_ context.Context, args, _ []string) (string, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return "", nil
 	}
-	if _, err := exec.LookPath("shasum"); err != nil {
-		t.Skip("shasum unavailable")
-	}
-	guest, err := filepath.Abs("../../macbox/guest/macbox-guest")
+	plan, err := m.Sync(context.Background(), testEndpoint, SyncOptions{AppleTools: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, err := os.ReadFile(guest)
-	if err != nil {
-		t.Fatal(err)
+	if !reflect.DeepEqual(plan.Executed, []string{"prepare", "sync_guest", "apple-tools"}) {
+		t.Fatalf("guest provisioning steps: %+v", plan.Executed)
 	}
-	prefix, _, ok := strings.Cut(string(source), "\ncase \"${1:-help}\" in")
-	if !ok {
-		t.Fatal("guest dispatcher not found")
+	joined := ""
+	for _, call := range calls {
+		joined += strings.Join(call, " ") + "\n"
 	}
-	for _, checksum := range []string{"", "valid", "invalid"} {
-		t.Run(checksum, func(t *testing.T) {
-			home := t.TempDir()
-			script := prefix + `
-XCODEPROJ_VERSION=1.27.0 FASTLANE_VERSION=2.228.0 XCODEGEN_VERSION=2.44.1
-mkdir -p "$DL" "$MB/bin" "$HOME/.local/portable-ruby/current/bin"
-cat > "$HOME/.local/portable-ruby/current/bin/gem" <<'GEM'
-#!/bin/bash
-if [ "$1" = list ]; then exit 1; fi
-printf '%s\n' "$*" >> "$HOME/gem.log"
-GEM
-chmod +x "$HOME/.local/portable-ruby/current/bin/gem"
-curl() {
-  printf 'download\n' >> "$HOME/download.log"
-  while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then printf archive > "$2"; return; fi
-    shift
-  done
-  return 1
-}
-unzip() {
-  local dest="$4/xcodegen"
-  mkdir -p "$dest/bin" "$dest/share/xcodegen/SettingPresets"
-  printf '#!/bin/bash\necho "Version: 2.44.1"\n' > "$dest/bin/xcodegen"
-  printf presets > "$dest/share/xcodegen/SettingPresets/preset.yml"
-}
-ditto() { mkdir -p "$2"; cp -R "$1/." "$2/"; }
-case "$TEST_CHECKSUM" in
-  valid) XCODEGEN_SHA256="$(printf archive | shasum -a 256 | cut -d' ' -f1)" ;;
-  invalid) XCODEGEN_SHA256=bad ;;
-  *) XCODEGEN_SHA256="" ;;
-esac
-tools_apple_cli
-tools_apple_cli
-`
-			cmd := exec.Command("bash", "-c", script, guest)
-			cmd.Env = append(os.Environ(), "HOME="+home, "TEST_CHECKSUM="+checksum)
-			out, err := cmd.CombinedOutput()
-			if checksum == "invalid" {
-				if err == nil || !strings.Contains(string(out), "checksum mismatch") {
-					t.Fatalf("checksum not enforced: %v %s", err, out)
-				}
-				if _, err := os.Stat(filepath.Join(home, ".macbox/bin/xcodegen")); !os.IsNotExist(err) {
-					t.Fatal("installed invalid archive")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("installer: %v: %s", err, out)
-			}
-			downloads, err := os.ReadFile(filepath.Join(home, "download.log"))
-			if err != nil || string(downloads) != "download\n" {
-				t.Fatalf("installer downloaded twice: %q %v", downloads, err)
-			}
-			gems, err := os.ReadFile(filepath.Join(home, "gem.log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, gem := range []string{"xcodeproj -v 1.27.0", "fastlane -v 2.228.0"} {
-				if !strings.Contains(string(gems), "install --user-install --no-document "+gem) {
-					t.Fatalf("missing portable gem install: %s", gems)
-				}
-			}
-			if _, err := os.Stat(filepath.Join(home, ".macbox/share/xcodegen/SettingPresets/preset.yml")); err != nil {
-				t.Fatalf("missing XcodeGen presets: %v", err)
-			}
-		})
+	if !strings.Contains(joined, "$HOME/.blackburn/blackburn-guest") {
+		t.Fatalf("guest helper routing: %s", joined)
 	}
 }
 

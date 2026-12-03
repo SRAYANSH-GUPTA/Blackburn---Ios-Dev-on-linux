@@ -23,10 +23,61 @@ func TestModesAndAliases(t *testing.T) {
 }
 func TestPresetAllocations(t *testing.T) {
 	c := Defaults()
+	if c.Runtime != "host" || c.VMName != "mac" || c.DataDir != "" || c.Endpoints["local"] != (Endpoint{"blackburn", "blackburn", "x86_64"}) {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
 	for name, want := range map[string][2]int{"headless": {5120, 4}, "studio": {8192, 8}, "hybrid": {0, 0}, "direct": {2048, 2}} {
 		p := c.Profiles[name]
 		if p.Memory != want[0] || p.CPUs != want[1] {
 			t.Fatal(name, p)
+		}
+	}
+}
+
+func TestEndpointKindsAndLegacyProvider(t *testing.T) {
+	for _, provider := range []string{"blackburn", "macbox"} {
+		ep := Endpoint{Provider: provider}
+		if !ep.IsLocalVM() || !ep.IsMacHost() {
+			t.Errorf("%s should be a local VM host", provider)
+		}
+	}
+	if ep := (Endpoint{Provider: "remote-mac"}); ep.IsLocalVM() || !ep.IsMacHost() {
+		t.Fatalf("remote Mac classification: %+v", ep)
+	}
+	if (Endpoint{Provider: "direct-ios"}).IsMacHost() {
+		t.Fatal("direct iOS classified as Mac host")
+	}
+	c := Defaults()
+	if err := Set(&c, "endpoints.local.provider", "macbox"); err != nil || c.Endpoints["local"].Provider != "blackburn" {
+		t.Fatalf("Set legacy provider: %+v %v", c.Endpoints["local"], err)
+	}
+	path := filepath.Join(t.TempDir(), "legacy.toml")
+	if err := os.WriteFile(path, []byte("[endpoints.local]\nprovider='macbox'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil || loaded.Endpoints["local"].Provider != "blackburn" {
+		t.Fatalf("Load legacy provider: %+v %v", loaded.Endpoints["local"], err)
+	}
+}
+
+func TestRuntimeVMAndDataDirValidation(t *testing.T) {
+	for _, tt := range []struct {
+		runtime, vm, data string
+		valid             bool
+	}{
+		{"host", "mac", "", true}, {"container", "my-vm_2", "/tmp/blackburn", true},
+		{"", "", "", true}, {"podman", "mac", "", false}, {"host", "../mac", "", false},
+		{"host", "mac", "relative", false}, {"host", "mac", "/tmp/a\n", false},
+	} {
+		c := Defaults()
+		c.Runtime, c.VMName, c.DataDir = tt.runtime, tt.vm, tt.data
+		err := c.Validate()
+		if (err == nil) != tt.valid {
+			t.Errorf("runtime=%q vm=%q data=%q: %v", tt.runtime, tt.vm, tt.data, err)
+		}
+		if tt.valid && c.Runtime == "" {
+			t.Error("empty runtime did not normalize to host")
 		}
 	}
 }
@@ -62,6 +113,18 @@ func TestPrecedence(t *testing.T) {
 	}
 	if c.Profiles["studio"].CPUs != 8 {
 		t.Fatal("mutated saved config")
+	}
+}
+
+func TestRuntimeEnvironmentOverrides(t *testing.T) {
+	c, _, err := Effective(Defaults(), "", []string{"BLACKBURN_RUNTIME=container", "BLACKBURN_VM=work_vm", "BLACKBURN_DATA_DIR=/srv/blackburn"})
+	if err != nil || c.Runtime != "container" || c.VMName != "work_vm" || c.DataDir != "/srv/blackburn" {
+		t.Fatalf("overrides: %+v %v", c, err)
+	}
+	for _, env := range [][]string{{"BLACKBURN_RUNTIME=podman"}, {"BLACKBURN_VM=../mac"}, {"BLACKBURN_DATA_DIR=relative"}} {
+		if _, _, err := Effective(Defaults(), "", env); err == nil {
+			t.Errorf("accepted %v", env)
+		}
 	}
 }
 func TestInvalidConfiguration(t *testing.T) {

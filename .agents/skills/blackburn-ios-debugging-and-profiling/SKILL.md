@@ -9,7 +9,7 @@ description: >-
 
 # iOS Debugging & Profiling (Linux Editor -> macOS Guest)
 
-Use the configured `macbox` or `remote-mac` endpoint and matching simulator architecture. Guest Xcode supplies `sourcekit-lsp`, `lldb-dap`, `dwarfdump`, `atos`, and `xctrace`; a Linux editor is the client. Keep the exact app build, matching symbols, runtime, and reproduction steps with findings.
+Use the configured `blackburn` or `remote-mac` endpoint and matching simulator architecture. Guest Xcode supplies `sourcekit-lsp`, `lldb-dap`, `dwarfdump`, `atos`, and `xctrace`; a Linux editor is the client. Keep the exact app build, matching symbols, runtime, and reproduction steps with findings.
 
 ---
 

@@ -24,7 +24,7 @@ func fixture(t *testing.T, dir, path, body string) {
 	}
 }
 func endpoint(arch string) config.Endpoint {
-	return config.Endpoint{Provider: "macbox", SSH: "macbox", Architecture: arch}
+	return config.Endpoint{Provider: "blackburn", SSH: "blackburn", Architecture: arch}
 }
 func kmpFixture(t *testing.T) KMPProject {
 	t.Helper()
@@ -293,7 +293,7 @@ func TestGenerateCI(t *testing.T) {
 }
 func TestEndpointValidation(t *testing.T) {
 	ctx := context.Background()
-	for _, ep := range []config.Endpoint{{Provider: "direct-ios", SSH: "macbox"}, {Provider: "macbox", SSH: "-oBad"}, {Provider: "macbox", SSH: "host\ninjected"}} {
+	for _, ep := range []config.Endpoint{{Provider: "direct-ios", SSH: "blackburn"}, {Provider: "blackburn", SSH: "-oBad"}, {Provider: "blackburn", SSH: "host\ninjected"}} {
 		if _, e := (DeviceManager{}).Launch(ctx, ep, "id", "com.app", true); e == nil {
 			t.Fatal("accepted", ep)
 		}

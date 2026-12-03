@@ -190,7 +190,7 @@ func TestGuestCrashAndErrorBoundaries(t *testing.T) {
 		t.Fatal("invalid endpoint executed")
 		return "", nil
 	}
-	for _, ep := range []config.Endpoint{{Provider: "direct-ios"}, {Provider: "remote-mac", SSH: "-bad"}, {Provider: "macbox", SSH: "bad host"}} {
+	for _, ep := range []config.Endpoint{{Provider: "direct-ios"}, {Provider: "remote-mac", SSH: "-bad"}, {Provider: "blackburn", SSH: "bad host"}} {
 		if _, err := c.ListCrashes(context.Background(), ep, ""); err == nil {
 			t.Fatal("invalid endpoint accepted")
 		}

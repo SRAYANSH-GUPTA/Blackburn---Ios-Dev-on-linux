@@ -22,28 +22,37 @@ func normalizeViewer(v string) (string, error) {
 }
 
 func (a *App) viewer(s Session) (string, error) {
-	if s.Mode == "" || s.Stage == "STOPPED" {
-		return "none", nil
-	}
-	if s.Endpoint.Provider != "macbox" {
-		return "", fail("CAPABILITY_UNSUPPORTED", "viewer control requires the local macbox provider", 3)
-	}
 	running, e := a.running()
 	if e != nil {
 		return "", e
 	}
+	return a.viewerForRunningState(s, running)
+}
+
+func (a *App) viewerForRunningState(s Session, running bool) (string, error) {
+	if s.Mode == "" || s.Stage == "STOPPED" {
+		return "none", nil
+	}
+	if !s.Endpoint.IsLocalVM() {
+		return "", fail("CAPABILITY_UNSUPPORTED", "viewer control requires a local VM", 3)
+	}
 	if !running {
 		return "none", nil
 	}
-	out, e := a.call(filepath.Join(a.Root, "macbox/macbox"), "view", "get")
+	c, e := config.Load(a.ConfigPath)
 	if e != nil {
 		return "", e
 	}
-	// Strict parsing prevents stale/legacy provider output from being presented as fact.
+	out, e := a.vmEngine(c).ViewGet()
+	if e != nil {
+		return "", e
+	}
 	v := strings.TrimSpace(out)
 	switch v {
-	case "none", "native":
-		return v, nil
+	case "hidden":
+		return "none", nil
+	case "visible":
+		return "native", nil
 	}
 	return "", fmt.Errorf("invalid provider viewer state %q", v)
 }
@@ -133,8 +142,17 @@ func (a *App) view(args []string) error {
 		return fail("RESTART_REQUIRED", strings.Join(plan.Reasons, ", ")+"; repeat with --allow-restart (debugger will disconnect)", 6)
 	}
 	if requested == "native" {
-		if _, e = a.call(filepath.Join(a.Root, "macbox/macbox"), "view", "capabilities"); e != nil {
-			return fail("UNMET_PREREQUISITE", "native close protection unavailable: "+e.Error(), 3)
+		c, err := config.Load(a.ConfigPath)
+		if err != nil {
+			return err
+		}
+		caps, err := a.vmEngine(c).ViewCapabilities(!plan.Restart)
+		ready := caps.Viewer
+		if plan.Restart {
+			ready = caps.Detach
+		}
+		if err != nil || !ready {
+			return fail("UNMET_PREREQUISITE", "native viewer capability unavailable", 3)
 		}
 		if e = a.nativeSocket(); e != nil {
 			return e
@@ -153,7 +171,12 @@ func (a *App) view(args []string) error {
 	if e = writeJournal(); e != nil {
 		return e
 	}
-	provider := func(v string) error { _, err := a.call(filepath.Join(a.Root, "macbox/macbox"), "view", v); return err }
+	c, e := config.Load(a.ConfigPath)
+	if e != nil {
+		return e
+	}
+	engine := a.vmEngine(c)
+	provider := func(v string) error { return engine.ViewSet(v) }
 	if plan.Restart {
 		e = a.restartView(old, target)
 	} else {

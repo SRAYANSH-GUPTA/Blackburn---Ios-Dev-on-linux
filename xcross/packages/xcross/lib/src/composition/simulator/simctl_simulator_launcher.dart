@@ -13,7 +13,7 @@ import 'package:xcross/src/shared/flutter/models/hot_reload_config.dart';
 import 'package:xcross/src/shared/models/pack_result.dart';
 import 'package:xcross/src/shared/runtime/xcross_runtime.dart';
 
-/// Runs CoreSimulator locally on macOS or over an SSH alias (including macbox).
+/// Runs CoreSimulator locally on macOS or over the Blackburn SSH alias.
 /// SSH configuration owns credentials, ports and host-key verification.
 @internal
 final class SimctlSimulatorLauncher<T extends PlatformHostInterface> {
@@ -22,7 +22,7 @@ final class SimctlSimulatorLauncher<T extends PlatformHostInterface> {
   Map<String, String> get _env => runtime.runner.effectiveEnvironment;
   String? get host =>
       _env['XCROSS_SIMULATOR_HOST'] ??
-      (runtime.host.name == 'linux' ? 'macbox' : null);
+      (runtime.host.name == 'linux' ? 'blackburn' : null);
   String? get _host => host;
 
   static String quote(String value) => "'${value.replaceAll("'", r"'\''")}'";
@@ -116,7 +116,7 @@ final class SimctlSimulatorLauncher<T extends PlatformHostInterface> {
   }) async {
     if ((_host == null || _host!.isEmpty) && runtime.host.name != 'macos') {
       throw XcrossError(
-        'Set XCROSS_SIMULATOR_HOST to an SSH Mac alias (e.g. macbox).',
+        'Set XCROSS_SIMULATOR_HOST to an SSH Mac alias (e.g. blackburn).',
       );
     }
     Process? launch;
