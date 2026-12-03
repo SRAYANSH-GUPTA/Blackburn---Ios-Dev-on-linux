@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,7 +26,7 @@ func (a *App) probeHardware() (hardware.Report, error) {
 	}
 	return hardware.Probe("/")
 }
-func (a *App) prerequisites() (hardware.Report, error) {
+func (a *App) prerequisites(c config.Config) (hardware.Report, error) {
 	r, e := a.probeHardware()
 	if e != nil {
 		return r, e
@@ -48,39 +50,29 @@ func (a *App) prerequisites() (hardware.Report, error) {
 		if errno != 0 || version != 12 {
 			return r, fmt.Errorf("KVM API unavailable (version %d, errno %d)", version, errno)
 		}
-		hasAMD := false
-		hasIntel := false
-		for _, g := range r.GPUs {
-			if g.Vendor == "0x1002" {
-				hasAMD = true
-			}
-			if g.Vendor == "0x8086" || g.Vendor == "" {
-				hasIntel = true
-			}
+		u, err := os.OpenFile("/dev/udmabuf", os.O_RDWR, 0)
+		if err != nil {
+			return r, fmt.Errorf("/dev/udmabuf access required: %w", err)
 		}
-		if hasAMD && !hasIntel {
-			u, err := os.OpenFile("/dev/udmabuf", os.O_RDWR, 0)
-			if err != nil {
-				return r, fmt.Errorf("AMD Radeon zero-copy guest memory import requires /dev/udmabuf access: %w", err)
-			}
-			u.Close()
-		}
+		u.Close()
 	}
 	if r.GuestMiB < 4096 {
 		return r, fmt.Errorf("insufficient RAM for host reserve and 4 GiB guest")
 	}
 	if len(r.GPUs) == 0 {
-		return r, fmt.Errorf("supported Intel or AMD display GPU not detected")
+		return r, fmt.Errorf("supported display GPU not detected")
 	}
-	if _, e = a.docker("info", "--format", "{{.ServerVersion}}"); e != nil {
-		return r, fmt.Errorf("Docker daemon unavailable: %w", e)
+	if a.vmPaths(c).Runtime == "container" {
+		if _, e = a.Run(context.Background(), []string{a.vmPaths(c).Docker, "info"}, a.Env); e != nil {
+			return r, fmt.Errorf("Docker or Podman unavailable: %w", e)
+		}
 	}
 	v, e := a.call("vulkaninfo", "--summary")
 	if e != nil {
 		return r, fmt.Errorf("Vulkan unavailable: %w", e)
 	}
-	if !regexp.MustCompile(`(?mi)^\s*driverName\s*=\s*(Intel open-source Mesa driver|anv|radv|AMD open-source driver|Mesa RADV)\s*$`).MatchString(v) {
-		return r, fmt.Errorf("Intel Mesa ANV or AMD Mesa RADV Vulkan device required")
+	if !regexp.MustCompile(`(?mi)^\s*driverName\s*=\s*(?:Intel open-source Mesa driver|anv|Intel ANV|radv|AMD open-source driver|Mesa RADV|NVK|Mesa NVK|NVIDIA.*)$`).MatchString(v) {
+		return r, fmt.Errorf("Intel ANV, AMD RADV, or NVIDIA Vulkan device required")
 	}
 	r.Vulkan = v
 	return r, nil
@@ -89,9 +81,13 @@ func optimized(c config.Config, r hardware.Report) config.Config {
 	c.CPUSet = r.CPUList
 	c.ShaderCache = "2G"
 	for name, p := range c.Profiles {
-		if c.Endpoints[p.Endpoint].Provider == "macbox" {
-			p.Memory = r.GuestMiB
-			p.CPUs = r.VCPUs
+		if c.Endpoints[p.Endpoint].IsLocalVM() {
+			if p.Memory <= 0 || p.Memory > r.GuestMiB {
+				p.Memory = r.GuestMiB
+			}
+			if p.CPUs <= 0 || p.CPUs > r.VCPUs {
+				p.CPUs = r.VCPUs
+			}
 			c.Profiles[name] = p
 		}
 	}
@@ -106,15 +102,15 @@ func (a *App) initialize(c config.Config, args []string) error {
 	if f.NArg() != 0 {
 		return fail("INVALID_ARGUMENT", "unexpected arguments", 2)
 	}
-	if !validVMName(a.vm()) {
-		return fail("INVALID_ARGUMENT", "invalid MACBOX_VM", 2)
+	if !validVMName(a.vmPaths(c).VMName) {
+		return fail("INVALID_ARGUMENT", "invalid BLACKBURN_VM", 2)
 	}
 	unlock, e := a.lock()
 	if e != nil {
 		return e
 	}
 	defer unlock()
-	r, e := a.prerequisites()
+	r, e := a.prerequisites(c)
 	if e != nil {
 		return fail("UNMET_PREREQUISITE", e.Error(), 3)
 	}
@@ -135,7 +131,7 @@ func (a *App) initialize(c config.Config, args []string) error {
 			return nil
 		}
 	}
-	if e = a.checkApplianceState(); e != nil {
+	if e = a.checkApplianceState(c); e != nil {
 		return e
 	}
 	running, e := a.running()
@@ -145,7 +141,7 @@ func (a *App) initialize(c config.Config, args []string) error {
 	if running {
 		return fail("RESOURCE_BUSY", "stop the VM before retuning local profiles", 4)
 	}
-	if e = a.prepareWorkspace(); e != nil {
+	if e = a.prepareWorkspace(c); e != nil {
 		return e
 	}
 	if e = a.installXcross(); e != nil {
@@ -163,8 +159,8 @@ func (a *App) initialize(c config.Config, args []string) error {
 	fmt.Fprintln(a.Out, "Workspace prepared; import an appliance, then blackburn up. Existing VM files are retained.")
 	return nil
 }
-func (a *App) vmDir() string {
-	return filepath.Join(a.home(), "home/.local/share/reims-ctl/vms", a.vm())
+func (a *App) vmDir(c config.Config) string {
+	return a.vmPaths(c).VMDir
 }
 func (a *App) appliance(c config.Config, args []string) error {
 	if len(args) == 0 {
@@ -193,15 +189,15 @@ func (a *App) appliance(c config.Config, args []string) error {
 	if (sub != "export" && sub != "import") || (sub == "export" && (f.NArg() != 0 || output == "" || (compression != "zstd" && compression != "none"))) || (sub == "import" && f.NArg() != 1) {
 		return fail("INVALID_ARGUMENT", "usage: appliance export [--output=PATH] [--compress=zstd|none] | import FILE [--force]", 2)
 	}
-	if !validVMName(a.vm()) {
-		return fail("INVALID_ARGUMENT", "MACBOX_VM must be a simple filename", 2)
+	if !validVMName(a.vmPaths(c).VMName) {
+		return fail("INVALID_ARGUMENT", "BLACKBURN_VM must be a simple filename", 2)
 	}
 	unlock, e := a.lock()
 	if e != nil {
 		return e
 	}
 	defer unlock()
-	if e = a.checkApplianceState(); e != nil {
+	if e = a.checkApplianceState(c); e != nil {
 		return e
 	}
 	if sub == "export" {
@@ -210,13 +206,13 @@ func (a *App) appliance(c config.Config, args []string) error {
 		if e != nil {
 			return e
 		}
-		if s.Endpoint.Provider == "remote-mac" || s.Endpoint.Provider == "direct-ios" {
+		if !s.Endpoint.IsLocalVM() {
 			s = Session{}
 		}
 		if e = a.down(s, a.Timeout); e != nil {
 			return e
 		}
-		if e = a.retireStoppedContainer(); e != nil {
+		if e = retireStoppedEngine(context.Background(), a.vmEngine(c)); e != nil {
 			return e
 		}
 		tmp, e := os.MkdirTemp(a.StateDir, "export-*")
@@ -228,13 +224,13 @@ func (a *App) appliance(c config.Config, args []string) error {
 		if e = config.Save(snapshot, c); e != nil {
 			return e
 		}
-		if e = appliance.Export(a.vmDir(), snapshot, output, compression); e != nil {
+		if e = appliance.Export(a.vmDir(c), snapshot, output, compression); e != nil {
 			return e
 		}
 		fmt.Fprintln(a.Out, "Appliance exported:", output)
 		return nil
 	}
-	r, e := a.prerequisites()
+	r, e := a.prerequisites(c)
 	if e != nil {
 		return fail("UNMET_PREREQUISITE", e.Error(), 3)
 	}
@@ -246,10 +242,10 @@ func (a *App) appliance(c config.Config, args []string) error {
 		return fail("RESOURCE_BUSY", "stop VM before import (even with --force)", 4)
 	}
 	// Retire any stopped supervisor before replacing its VM files.
-	if e = a.retireStoppedContainer(); e != nil {
+	if e = retireStoppedEngine(context.Background(), a.vmEngine(c)); e != nil {
 		return e
 	}
-	parent := filepath.Dir(a.vmDir())
+	parent := filepath.Dir(a.vmDir(c))
 	if e = os.MkdirAll(parent, 0700); e != nil {
 		return e
 	}
@@ -283,7 +279,7 @@ func (a *App) appliance(c config.Config, args []string) error {
 	if e = toml.Unmarshal(data, &vm); e != nil {
 		return e
 	}
-	vm["name"] = a.vm()
+	vm["name"] = a.vmPaths(c).VMName
 	vm["cpus"] = r.VCPUs
 	vm["memory_mib"] = r.GuestMiB
 	vm["extra_env"] = map[string]any{"MESA_SHADER_CACHE_MAX_SIZE": "2G", "REIMS_VGPU_CLOSE_POLICY": "detach", "REIMS_VGPU_WINDOW": "0"}
@@ -294,7 +290,7 @@ func (a *App) appliance(c config.Config, args []string) error {
 	if e = config.Atomic(filepath.Join(stage, "vm.toml"), data); e != nil {
 		return e
 	}
-	if e = a.prepareWorkspace(); e != nil {
+	if e = a.prepareWorkspace(c); e != nil {
 		return e
 	}
 	// Preserve original manifest as provenance; vm.toml is deliberately retuned.
@@ -302,38 +298,58 @@ func (a *App) appliance(c config.Config, args []string) error {
 	if e = config.Atomic(filepath.Join(stage, "appliance-manifest.json"), b); e != nil {
 		return e
 	}
-	backup := a.vmDir() + ".pre-import"
-	if info, err := os.Lstat(a.vmDir()); err == nil {
+	dstDir := a.vmDir(c)
+	backup := dstDir + ".pre-import"
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return fmt.Errorf("backup already exists or inaccessible: %s", backup)
+	}
+	movedToBackup := false
+	if info, err := os.Lstat(dstDir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("VM destination must be a directory")
 		}
-		entries, err := os.ReadDir(a.vmDir())
+		entries, err := os.ReadDir(dstDir)
 		if err != nil {
 			return err
 		}
 		if len(entries) > 0 && !force {
 			return fail("RESOURCE_BUSY", "VM exists; use --force to retain it as .pre-import", 4)
 		}
-		if _, err = os.Lstat(backup); !os.IsNotExist(err) {
-			return fmt.Errorf("backup already exists or inaccessible: %s", backup)
-		}
-		if e = os.Rename(a.vmDir(), backup); e != nil {
+		if e = os.Rename(dstDir, backup); e != nil {
 			return e
 		}
+		movedToBackup = true
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	rollback := func() { _ = os.RemoveAll(a.vmDir()); _ = os.Rename(backup, a.vmDir()) }
-	if e = os.Rename(stage, a.vmDir()); e != nil {
-		_ = os.Rename(backup, a.vmDir())
+	rollback := func(cause error) error {
+		var rollbackErr error
+		if err := os.RemoveAll(dstDir); err != nil {
+			rollbackErr = errors.Join(rollbackErr, err)
+		}
+		if movedToBackup {
+			if err := os.Rename(backup, dstDir); err != nil {
+				rollbackErr = errors.Join(rollbackErr, err)
+			}
+		}
+		if rollbackErr != nil {
+			return errors.Join(cause, fmt.Errorf("import rollback failed: %w", rollbackErr))
+		}
+		return cause
+	}
+	if e = os.Rename(stage, dstDir); e != nil {
+		if movedToBackup {
+			if rbErr := os.Rename(backup, dstDir); rbErr != nil {
+				return errors.Join(e, fmt.Errorf("import rollback failed: %w", rbErr))
+			}
+		}
 		return e
 	}
 	if e = config.Save(a.ConfigPath, c); e != nil {
-		rollback()
-		return e
+		return rollback(e)
 	}
 	// reims-ctl discovers VMs through this directory and vm.toml; no daemon registry.
-	fmt.Fprintln(a.Out, "Appliance verified and registered:", a.vmDir())
+	fmt.Fprintln(a.Out, "Appliance verified and registered:", dstDir)
 	return nil
 }
 func validVMName(s string) bool {
@@ -342,59 +358,67 @@ func validVMName(s string) bool {
 
 // The normal lifecycle reports a boolean, but a paused/suspended QEMU must not
 // be mistaken for a cleanly stopped disk owner during packaging.
-func (a *App) checkApplianceState() error {
-	out, e := a.docker("inspect", "--format", "{{.State.Running}}", a.container())
-	if e != nil {
-		if strings.Contains(strings.ToLower(out+e.Error()), "no such") {
+func (a *App) checkApplianceState(c config.Config) error {
+	status, err := a.vmEngine(c).State(context.Background())
+	if err != nil {
+		if _, statErr := os.Lstat(a.vmPaths(c).VMDir); os.IsNotExist(statErr) {
 			return nil
 		}
-		return e
+		return err
 	}
-	state := strings.TrimSpace(out)
-	if state == "false" {
+	switch status.State {
+	case "stopped", "running":
 		return nil
+	case "paused", "suspended", "broken", "unknown":
+		return fail("RESOURCE_BUSY", "VM state "+status.State+" is not a clean shutdown; resume and shut down first", 4)
+	default:
+		return fail("RESOURCE_BUSY", "VM state "+status.State+" cannot be established", 4)
 	}
-	if state != "true" {
-		return fmt.Errorf("unrecognized container state %q", state)
-	}
-	out, e = a.ctl("list")
-	if e != nil {
-		return e
-	}
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) > 1 && f[0] == a.vm() {
-			if f[1] == "running" || f[1] == "stopped" {
-				return nil
-			}
-			return fail("RESOURCE_BUSY", "VM state "+f[1]+" is not a clean shutdown; resume and shut down first", 4)
-		}
-	}
-	return fmt.Errorf("cannot establish VM state from provider list")
 }
 
-// prepareWorkspace creates only missing provider configuration; existing settings
-// and credentials remain user-owned. The provider requires this marker to boot.
-func (a *App) prepareWorkspace() error {
-	for _, dir := range []string{filepath.Dir(a.vmDir()), filepath.Join(a.home(), "run"), filepath.Join(a.home(), "logs"), filepath.Join(a.home(), "shots")} {
-		if e := os.MkdirAll(dir, 0700); e != nil {
-			return e
+// prepareWorkspace creates the native Blackburn paths and writes defaults only once.
+func (a *App) prepareWorkspace(c config.Config) error {
+	p := a.vmPaths(c)
+	for _, dir := range []string{filepath.Join(p.ReimsDataDir, "vms"), p.RunDir, p.LogsDir, p.ShotsDir, p.BinDir, p.SrcDir, p.ReimsConfigDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
 		}
 	}
-	path := a.env("MACBOX_CONFIG", filepath.Join(a.env("XDG_CONFIG_HOME", config.Base("XDG_CONFIG_HOME", ".config")), "macbox/blackburn.env"))
-	if _, e := os.Stat(path); e == nil {
+	path := a.env("BLACKBURN_ENV", filepath.Join(p.ConfigDir, "env"))
+	if _, err := os.Stat(path); err == nil {
 		return nil
-	} else if !os.IsNotExist(e) {
-		return e
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	values := [][2]string{{"MACBOX_HOME", a.home()}, {"MACBOX_VM", a.vm()}, {"MACBOX_CONTAINER", a.container()}}
+	sshHost := a.env("BLACKBURN_SSH_HOST", "blackburn")
+	values := [][2]string{{"BLACKBURN_DATA_DIR", p.DataDir}, {"BLACKBURN_VM", p.VMName}, {"BLACKBURN_RUNTIME", p.Runtime}, {"BLACKBURN_RENDER_NODE", p.RenderNode}, {"BLACKBURN_CONTAINER_BIN", p.Docker}, {"BLACKBURN_CONTAINER", p.Container}, {"BLACKBURN_SSH_HOST", sshHost}}
 	var b strings.Builder
-	b.WriteString("# Blackburn provider workspace. Existing files are never overwritten.\n")
-	for _, v := range values {
-		if strings.ContainsAny(v[1], "'\"$`\\;\n\r") {
-			return fmt.Errorf("%s must be a literal provider value", v[0])
+	b.WriteString("# Blackburn workspace defaults. Existing files are never overwritten.\n")
+	for _, value := range values {
+		if strings.ContainsAny(value[1], "'\"$`\\;\n\r\x00") {
+			return fmt.Errorf("%s must be a literal setting", value[0])
 		}
-		fmt.Fprintf(&b, "%s='%s'\n", v[0], v[1])
+		fmt.Fprintf(&b, "%s='%s'\n", value[0], value[1])
 	}
-	return config.Atomic(path, []byte(b.String()))
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = f.WriteString(b.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return f.Close()
 }

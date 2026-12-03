@@ -18,12 +18,13 @@ for node in /sys/class/drm/renderD*/device; do
   cat "$node/vendor" "$node/device"
   readlink -f "$node/driver"
 done
-printf '\nSelected macbox settings\n'
-config=${MACBOX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/macbox/blackburn.env}
+printf '\nSelected Blackburn settings\n'
+config=${BLACKBURN_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/blackburn/config.toml}
 if [[ -r "$config" ]]; then
-  # Inspect rather than source the config; do not expose unrelated values.
-  rg '^(export )?MACBOX_(CPUS|MEMORY|CPUSET|RESOLUTION|REFRESH|GPU_TUNING|RENDER_NODE)=' "$config" || true
+	# Inspect rather than source the config; do not expose unrelated values.
+	rg '^(runtime|vm_name|data_dir|cpu_set|shader_cache_max_size)\s*=' "$config" || true
 fi
+env | rg '^BLACKBURN_(VM|RUNTIME|RENDER_NODE|CONTAINER|CONTAINER_BIN|SIM_STATE_DIR)=' || true
 printf '\nRunning QEMU threads\n'
 ps -eLo pid,tid,psr,pcpu,comm | awk 'NR == 1 || /qemu|CPU [0-9]+\/KVM/'
 if (($#)); then

@@ -1,0 +1,6 @@
+The patches in this directory are licensed under either the GNU General Public
+License, version 2.0 or later, or the GNU Lesser General Public License,
+version 3.0 or later, at your option, matching steelbrain/reims-vgpu.
+
+This is a license notice, not the text of either license. See the upstream
+reims-vgpu LICENSE file at the pinned commit documented in README.md.

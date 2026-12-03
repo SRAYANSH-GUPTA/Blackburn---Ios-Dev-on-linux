@@ -28,10 +28,10 @@ func TestDartShimDAPBridge(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "checkout $with spaces")
 	os.MkdirAll(dir, 0700)
-	Generate(dir, Options{"headless", "macbox", "x86_64", dir})
+	Generate(dir, Options{"headless", "blackburn", "x86_64", dir})
 	runtime := filepath.Join(dir, ".dart_tool/blackburn")
 	os.MkdirAll(runtime, 0700)
-	os.WriteFile(filepath.Join(runtime, "launch.json"), []byte(`{"device":"SIM-LIVE","environment":{"XCROSS_SIMULATOR_HOST":"macbox","XCROSS_SIMULATOR_ARCH":"x86_64"}}`), 0600)
+	os.WriteFile(filepath.Join(runtime, "launch.json"), []byte(`{"device":"SIM-LIVE","environment":{"XCROSS_SIMULATOR_HOST":"blackburn","XCROSS_SIMULATOR_ARCH":"x86_64"}}`), 0600)
 	fake := `#!/usr/bin/env python3
 import sys,json
 assert sys.argv[1:] == ['flutter','dap']
@@ -47,7 +47,7 @@ def send(obj):
         sys.stdout.buffer.write(frame[i:i+3]);sys.stdout.buffer.flush()
 m=read()
 assert m['arguments']['args'][1]=='SIM-LIVE'
-assert m['arguments']['env']['XCROSS_SIMULATOR_HOST']=='macbox'
+assert m['arguments']['env']['XCROSS_SIMULATOR_HOST']=='blackburn'
 assert m['arguments']['program']=='lib/é.dart'
 send({'type':'event','event':'output','body':{'output':'vm-serv'}})
 send({'type':'event','event':'output','body':{'output':'ice: ws://127.0.0.1:8181/auth=/ws\n'}})

@@ -102,8 +102,8 @@ func TestCommands(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	want := []string{"ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ControlMaster=no", "-R", "127.0.0.1:8101:127.0.0.1:8101", "macbox"}
-	if got := TunnelCommand("macbox", 8101); !reflect.DeepEqual(got, want) {
+	want := []string{"ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ControlMaster=no", "-R", "127.0.0.1:8101:127.0.0.1:8101", "blackburn"}
+	if got := TunnelCommand("blackburn", 8101); !reflect.DeepEqual(got, want) {
 		t.Fatal(got)
 	}
 }
@@ -117,17 +117,17 @@ func TestMetroLifecycle(t *testing.T) {
 		return calls, nil
 	}, StopProc: func(pid int) error { alive[pid] = false; return nil }}
 	info := ProjectInfo{Dir: t.TempDir(), Flavor: "bare-rn"}
-	if _, e := m.Start(ctx, info, "macbox", 0, true, false); e == nil || calls != 0 {
+	if _, e := m.Start(ctx, info, "blackburn", 0, true, false); e == nil || calls != 0 {
 		t.Fatal("Expo Go accepted", e)
 	}
-	s, e := m.Start(ctx, info, "macbox", 0, false, false)
+	s, e := m.Start(ctx, info, "blackburn", 0, false, false)
 	if e != nil || s.PID != 1 || s.TunnelPID != 2 {
 		t.Fatal(s, e)
 	}
 	if _, e = m.Status(ctx, info); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = m.Start(ctx, info, "macbox", 0, false, false); e != nil || calls != 2 {
+	if _, e = m.Start(ctx, info, "blackburn", 0, false, false); e != nil || calls != 2 {
 		t.Fatal(e, calls)
 	}
 	if e = m.Stop(ctx, info); e != nil {
@@ -149,7 +149,7 @@ func TestMetroLifecycle(t *testing.T) {
 		alive[3] = true
 		return 3, nil
 	}
-	if _, e = m.Start(ctx, info, "macbox", 0, false, false); e == nil || alive[3] {
+	if _, e = m.Start(ctx, info, "blackburn", 0, false, false); e == nil || alive[3] {
 		t.Fatal("failed tunnel leaked Metro", e)
 	}
 }
@@ -171,7 +171,7 @@ func TestPipeline(t *testing.T) {
 		}
 		return "", nil
 	}}
-	pre, e := p.Prebuild(ctx, info, "macbox", PrebuildOptions{Clean: true, Pods: true, RNFromSource: true, DryRun: true})
+	pre, e := p.Prebuild(ctx, info, "blackburn", PrebuildOptions{Clean: true, Pods: true, RNFromSource: true, DryRun: true})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -183,11 +183,11 @@ func TestPipeline(t *testing.T) {
 	if len(calls) != 0 {
 		t.Fatal("dry run executed")
 	}
-	if _, e = p.Prebuild(ctx, info, "macbox", PrebuildOptions{Pods: true}); e != nil || len(calls) != 3 {
+	if _, e = p.Prebuild(ctx, info, "blackburn", PrebuildOptions{Pods: true}); e != nil || len(calls) != 3 {
 		t.Fatal(e, calls)
 	}
 	calls = nil
-	plan, e := p.Build(ctx, info, "macbox", BuildOptions{UDID: "SIM-1", DryRun: true})
+	plan, e := p.Build(ctx, info, "blackburn", BuildOptions{UDID: "SIM-1", DryRun: true})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -206,11 +206,11 @@ func TestPipeline(t *testing.T) {
 			}
 		}
 	}
-	result, e := p.Build(ctx, info, "macbox", BuildOptions{UDID: "SIM-1"})
+	result, e := p.Build(ctx, info, "blackburn", BuildOptions{UDID: "SIM-1"})
 	if e != nil || len(calls) != 3 || !result.Installed || !result.Launched || result.BundleID != "org.demo" || result.AppPath != "/tmp/Demo.app" {
 		t.Fatal(result, e, calls)
 	}
-	plan, e = p.Build(ctx, info, "macbox", BuildOptions{Target: "device", Configuration: "Release", Xcconfig: "a'b.xcconfig", DryRun: true})
+	plan, e = p.Build(ctx, info, "blackburn", BuildOptions{Target: "device", Configuration: "Release", Xcconfig: "a'b.xcconfig", DryRun: true})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -221,11 +221,11 @@ func TestPipeline(t *testing.T) {
 	p.Run = func(context.Context, []string, []string) (string, error) {
 		return "failure", errors.New("rsync failure")
 	}
-	if _, e = p.Build(ctx, info, "macbox", BuildOptions{}); e == nil {
+	if _, e = p.Build(ctx, info, "blackburn", BuildOptions{}); e == nil {
 		t.Fatal("execution failure ignored")
 	}
 	info.Flavor = "bare-rn"
-	plan, e = p.Prebuild(ctx, info, "macbox", PrebuildOptions{Pods: true, DryRun: true})
+	plan, e = p.Prebuild(ctx, info, "blackburn", PrebuildOptions{Pods: true, DryRun: true})
 	if e != nil || strings.Contains(planText(plan), "expo prebuild") {
 		t.Fatal(plan, e)
 	}
@@ -250,7 +250,7 @@ func TestGuestBuildScriptExecution(t *testing.T) {
 mkdir -p ../.blackburn-build
 case "$*" in *-showBuildSettings*) printf '[{"buildSettings":{"TARGET_BUILD_DIR":"/tmp","FULL_PRODUCT_NAME":"Demo.app"}}]' ;; esac`)
 	info := ProjectInfo{Dir: t.TempDir(), Flavor: "expo-managed", PackageManager: "npm", Scheme: "Demo"}
-	plan, e := (Pipeline{}).Build(context.Background(), info, "macbox", BuildOptions{DryRun: true})
+	plan, e := (Pipeline{}).Build(context.Background(), info, "blackburn", BuildOptions{DryRun: true})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -281,118 +281,5 @@ case "$*" in *-showBuildSettings*) printf '[{"buildSettings":{"TARGET_BUILD_DIR"
 	b, _ = os.ReadFile(filepath.Join(home, "calls"))
 	if strings.Count(string(b), "npm\n") != 2 {
 		t.Fatal("dependency cache ignored manifest change", string(b))
-	}
-}
-
-func TestSimulatorHelperBareDetection(t *testing.T) {
-	source, e := os.ReadFile("../../macbox/sims/bin/mac-sim")
-	if e != nil {
-		t.Fatal(e)
-	}
-	s := string(source)
-	start := strings.Index(s, "detect_app_dir() {")
-	end := strings.Index(s[start:], "\nsdk_major() {")
-	if start < 0 || end < 0 {
-		t.Fatal("helper missing")
-	}
-	root := t.TempDir()
-	put(t, root, "packages/native/package.json", `{"dependencies":{"react-native":"0.81"}}`)
-	script := "log() { echo \"$*\" >&2; }; ROOT=" + quote(root) + "\n" + s[start:start+end] + "\ndetect_app_dir\n"
-	out, e := exec.Command("bash", "-c", script).CombinedOutput()
-	if e != nil || strings.TrimSpace(string(out)) != "packages/native" {
-		t.Fatal(e, string(out))
-	}
-}
-
-func TestRemoteHelperBareBuild(t *testing.T) {
-	source, e := os.ReadFile("../../macbox/sims/bin/mac-sim-remote")
-	if e != nil {
-		t.Fatal(e)
-	}
-	for _, conf := range []string{"Debug", "Release"} {
-		t.Run(conf, func(t *testing.T) {
-			home := t.TempDir()
-			bin := filepath.Join(home, ".macbox/bin")
-			app := filepath.Join(home, "src")
-			tool := func(name, body string) {
-				put(t, bin, name, "#!/bin/bash\nset -eu\n"+body)
-				if e := os.Chmod(filepath.Join(bin, name), 0700); e != nil {
-					t.Fatal(e)
-				}
-			}
-			tool("npm", `echo npm >> "$HOME/calls"; mkdir -p node_modules`)
-			tool("pod", `echo pod >> "$HOME/calls"; mkdir -p Demo.xcworkspace`)
-			tool("npx", `echo unexpected-expo >> "$HOME/calls"; exit 1`)
-			tool("xcodebuild", `echo "xcodebuild $*" >> "$HOME/calls"
-while [ "$#" -gt 0 ]; do case "$1" in -derivedDataPath) shift; dd="$1" ;; -configuration) shift; conf="$1" ;; esac; shift; done
-mkdir -p "$dd/Build/Products/$conf-iphonesimulator/Demo.app"`)
-			tool("xcrun", `echo "xcrun $*" >> "$HOME/calls"`)
-			tool("plistbuddy", `echo org.demo`)
-			put(t, app, "package.json", `{"dependencies":{"react-native":"0.81"}}`)
-			put(t, app, "ios/Podfile", "")
-			script := strings.ReplaceAll(string(source), "/usr/libexec/PlistBuddy", quote(filepath.Join(bin, "plistbuddy")))
-			cmd := exec.Command("bash", "-c", script, "helper", "build", app, ".", "SIM-1", "8101", conf, "bare-rn")
-			cmd.Env = append(os.Environ(), "HOME="+home)
-			out, e := cmd.CombinedOutput()
-			if e != nil || !strings.Contains(string(out), "BUNDLE_ID=org.demo") {
-				t.Fatal(e, string(out))
-			}
-			b, _ := os.ReadFile(filepath.Join(home, "calls"))
-			calls := string(b)
-			if strings.Contains(calls, "unexpected-expo") || !strings.Contains(calls, "pod\n") || !strings.Contains(calls, "-workspace "+app+"/ios/Demo.xcworkspace") || !strings.Contains(calls, "-configuration "+conf) || !strings.Contains(calls, "simctl install SIM-1") {
-				t.Fatal(calls)
-			}
-			if strings.Contains(calls, "RCT_jsLocation 127.0.0.1:8101") != (conf == "Debug") {
-				t.Fatal(calls)
-			}
-		})
-	}
-}
-
-func TestSimulatorHelperMetroCommands(t *testing.T) {
-	b, e := os.ReadFile("../../macbox/sims/bin/mac-sim")
-	if e != nil {
-		t.Fatal(e)
-	}
-	s := string(b)
-	start := strings.Index(s, "start_metro() {")
-	end := strings.Index(s[start:], "\n# This checkout's folder name")
-	for _, expo := range []bool{false, true} {
-		t.Run(map[bool]string{false: "bare", true: "expo"}[expo], func(t *testing.T) {
-			d := t.TempDir()
-			deps := `{"dependencies":{"react-native":"0.81"}}`
-			if expo {
-				deps = `{"dependencies":{"expo":"54"}}`
-			}
-			put(t, d, "package.json", deps)
-			script := `die() { echo "$*" >&2; exit 1; }
-stop_metro() { :; }
-systemd-run() { printf '%s\n' "$*" >> "$DEV_DIR/calls"; }
-curl() { echo packager-status:running; }
-on_mac() { echo packager-status:running; }
-unit_active() { return 0; }
-DEV_DIR=` + quote(d) + `
-METRO_UNIT=metro TUNNEL_UNIT=tunnel PORT=8101 HOST=macbox
-` + s[start:start+end] + "\nstart_metro " + quote(d) + "\n"
-			cmd := exec.Command("bash", "-c", script)
-			if out, e := cmd.CombinedOutput(); e != nil {
-				t.Fatal(e, string(out))
-			}
-			b, _ := os.ReadFile(filepath.Join(d, "calls"))
-			want := "npx react-native start --host 127.0.0.1 --port 8101"
-			if expo {
-				want = "npx expo start --localhost --port 8101"
-			}
-			if !strings.Contains(string(b), want) {
-				t.Fatal(string(b))
-			}
-			if !expo {
-				cmd = exec.Command("bash", "-c", script[:strings.LastIndex(script, "\nstart_metro ")]+"\nstart_metro "+quote(d)+" --go\n")
-				out, e := cmd.CombinedOutput()
-				if e == nil || !strings.Contains(string(out), "MODE=go requires Expo") {
-					t.Fatal(e, string(out))
-				}
-			}
-		})
 	}
 }

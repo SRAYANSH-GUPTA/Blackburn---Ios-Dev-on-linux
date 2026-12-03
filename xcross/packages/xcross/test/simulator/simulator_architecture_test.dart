@@ -36,8 +36,8 @@ void main() {
     expect(() => parser.parse(['--arch', 'sparc']), throwsA(anything));
   });
 
-  test('simulator host defaults to macbox on Linux and honors overrides', () {
-    expect(SimctlSimulatorLauncher(testRuntime()).host, 'macbox');
+  test('simulator host defaults to blackburn on Linux and honors overrides', () {
+    expect(SimctlSimulatorLauncher(testRuntime()).host, 'blackburn');
     expect(
       SimctlSimulatorLauncher(
         testRuntime(environment: {'XCROSS_SIMULATOR_HOST': 'my-air'}),

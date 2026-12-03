@@ -106,3 +106,15 @@ func TestAMDRyzenRadeonProbe(t *testing.T) {
 		t.Fatalf("unexpected GPU: %+v", r.GPUs[0])
 	}
 }
+
+func TestNVIDIADisplayProbe(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "sys/devices/system/cpu/online", "0-1")
+	fixture(t, root, "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de")
+	fixture(t, root, "sys/bus/pci/devices/0000:01:00.0/device", "0x2684")
+	fixture(t, root, "sys/bus/pci/devices/0000:01:00.0/class", "0x030000")
+	r, err := Probe(root)
+	if err != nil || len(r.GPUs) != 1 || r.GPUs[0].Vendor != "0x10de" || r.GPUs[0].Device != "0x2684" || r.GPUs[0].Family != "NVIDIA display (unclassified)" {
+		t.Fatalf("%+v %v", r, err)
+	}
+}

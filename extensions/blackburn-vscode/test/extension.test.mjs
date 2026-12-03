@@ -908,7 +908,7 @@ test('stop during live rebuild cancels restart and rejects late live frames', as
   } finally { h.LivePreviewPanel.close(); }
 });
 
-test('live simulator forwards frame size, strips macbox device suffix, and switches appearance via PING', async () => {
+test('live simulator forwards frame size, strips Blackburn device suffix, and switches appearance via PING', async () => {
   const h = await workspaceHarness();
   const binaries = [], streams = [], calls = [];
   const fakeCli = {
@@ -917,7 +917,7 @@ test('live simulator forwards frame size, strips macbox device suffix, and switc
       if (args[0] === 'status') {
         return JSON.stringify({
           vm_state: 'running', running_mode: 'headless', stage: 'SIM_READY', leased_simulator: 'SIM-9', active_simulator: 'SIM-9',
-          booted_simulators: [{ udid: 'SIM-9', name: 'iPhone 17 Pro (macbox slim 2)' }]
+          booted_simulators: [{ udid: 'SIM-9', name: 'iPhone 17 Pro (blackburn slim 2)' }]
         });
       }
       return '{}';
@@ -1068,12 +1068,13 @@ test('stream non-zero exit reports an error and built events fetch fallback scre
 test('device names match only the active or leased UDID', async () => {
   const h = await readinessHarness(async () => '{}');
   try {
-    const booted_simulators = [{ udid: 'OTHER', name: 'Wrong iPhone' }, { udid: 'LEASED', name: 'Leased iPhone' }, { udid: 'ACTIVE', name: 'Active iPhone (macbox slim)' }];
+    const booted_simulators = [{ udid: 'OTHER', name: 'Wrong iPhone' }, { udid: 'LEASED', name: 'Leased iPhone' }, { udid: 'ACTIVE', name: 'Active iPhone (blackburn slim)' }, { udid: 'LEGACY', name: 'Legacy iPhone (macbox slim)' }];
     assert.equal(h.panel.extractDeviceName({ leased_simulator: 'MISSING', booted_simulators }), undefined);
     assert.equal(h.panel.extractDeviceName({ active_simulator: 'MISSING', leased_simulator: 'LEASED', booted_simulators }), undefined);
     assert.equal(h.panel.extractDeviceName({ booted_simulators }), undefined);
     assert.equal(h.panel.extractDeviceName({ active_simulator: '  ', leased_simulator: 'LEASED', booted_simulators }), 'Leased iPhone');
     assert.equal(h.panel.extractDeviceName({ active_simulator: 'ACTIVE', leased_simulator: 'LEASED', booted_simulators }), 'Active iPhone');
+    assert.equal(h.panel.extractDeviceName({ active_simulator: 'LEGACY', leased_simulator: 'LEASED', booted_simulators }), 'Legacy iPhone');
   } finally { h.LivePreviewPanel.close(); }
 });
 

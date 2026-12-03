@@ -566,7 +566,7 @@ func (m *mockRemote) assertCleaned(t *testing.T) {
 	}
 }
 func TestKeychain(t *testing.T) {
-	ep := config.Endpoint{Provider: "macbox", SSH: "macbox", Architecture: "x86_64"}
+	ep := config.Endpoint{Provider: "blackburn", SSH: "blackburn", Architecture: "x86_64"}
 	ctx := context.Background()
 	creds, _ := testKey(t)
 	t.Run("dry run", func(t *testing.T) {
@@ -770,7 +770,7 @@ func TestSecurityStdin(t *testing.T) {
 
 func TestUploadTestFlight(t *testing.T) {
 	creds, _ := testKey(t)
-	ep := config.Endpoint{Provider: "macbox", SSH: "macbox"}
+	ep := config.Endpoint{Provider: "blackburn", SSH: "blackburn"}
 	ipa := makeIPA(t, thinMachO(0x0100000c, 1, 0x32), true, nil, nil)
 	for _, wait := range []bool{true, false} {
 		t.Run(fmt.Sprintf("wait=%t", wait), func(t *testing.T) {
@@ -811,7 +811,7 @@ func TestUploadTestFlight(t *testing.T) {
 }
 func TestCanceledGuestCleanup(t *testing.T) {
 	c, _ := testKey(t)
-	ep := config.Endpoint{Provider: "macbox", SSH: "macbox"}
+	ep := config.Endpoint{Provider: "blackburn", SSH: "blackburn"}
 	ipa := makeIPA(t, thinMachO(0x0100000c, 1, 0x32), true, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -846,7 +846,7 @@ func TestSigningStatus(t *testing.T) {
 		}
 		return "1) ABC \"Apple Distribution\"\nBLACKBURN_PROFILES\n/profile.mobileprovision\n", nil
 	}
-	r, e := (KeychainManager{Run: run}).SigningStatus(context.Background(), config.Endpoint{Provider: "macbox", SSH: "macbox"}, "")
+	r, e := (KeychainManager{Run: run}).SigningStatus(context.Background(), config.Endpoint{Provider: "blackburn", SSH: "blackburn"}, "")
 	if e != nil || !called || len(r.Identities) != 1 || len(r.Profiles) != 1 {
 		t.Fatal(r, e)
 	}

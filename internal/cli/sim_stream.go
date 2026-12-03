@@ -51,7 +51,8 @@ func (a *App) simStream(s *Session, args []string) error {
 		udid = "booted"
 	}
 	options := fmt.Sprintf(" --udid %s --fps %d --max-width %d --quality %d", quote(udid), fps, width, quality)
-	assetsPath := ".blackburn/hotreload/" + nativedx.AssetsVersion()
+	version := nativedx.AssetsVersion()
+	assetsPath := ".blackburn/hotreload/" + version
 	command := `exec "$HOME/` + assetsPath + `/blackburn-sim-stream"` + options
 	if dry {
 		return a.pipelineResult(map[string]any{"schema_version": 1, "dry_run": true, "udid": udid, "fps": fps, "max_width": width, "quality": quality, "command": command}, nil, asJSON)
@@ -81,28 +82,43 @@ func (a *App) simStream(s *Session, args []string) error {
 		defer cancel()
 		_, _ = a.Run(cleanup, []string{"ssh", "-o", "BatchMode=yes", "-S", control, "-O", "exit", "--", ep.SSH}, a.Env)
 	}()
-	home, err := remote(`printf '%s' "$HOME"`)
-	if err != nil {
-		return err
-	}
-	home = strings.TrimSpace(home)
-	if !filepath.IsAbs(home) || strings.ContainsAny(home, "\r\n\x00") {
-		return fmt.Errorf("invalid guest HOME")
-	}
-	assetsDir := filepath.ToSlash(filepath.Join(home, assetsPath))
 	assets := nativedx.EmbeddedAssets()
 	names := make([]string, 0, len(assets))
 	for name := range assets {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	sync := "mkdir -p " + quote(assetsDir)
+	remoteAssetPath := func(name string) string { return `"$HOME"/` + quote(assetsPath+"/"+name) }
+	checks := []string{"test -f " + remoteAssetPath(".blackburn-assets-version"), "test \"$(cat " + remoteAssetPath(".blackburn-assets-version") + " 2>/dev/null)\" = " + quote(version)}
 	for _, name := range names {
-		sync += " && printf '%s' " + quote(base64.StdEncoding.EncodeToString(assets[name])) + " | /usr/bin/base64 -D > " + quote(assetsDir+"/"+name)
+		checks = append(checks, "test -f "+remoteAssetPath(name))
 	}
-	if _, err = remote(sync); err != nil {
+	probe := `printf '%s' "$HOME"; printf '\000'; if ` + strings.Join(checks, " && ") + `; then printf 'cached'; else printf 'sync'; fi`
+	// Keep the cache probe in the HOME SSH round trip so a hit never sends asset payloads.
+	home, err := remote(probe)
+	if err != nil {
 		return err
 	}
+	home, cacheStatus, hasCacheStatus := strings.Cut(home, "\x00")
+	home = strings.TrimSpace(home)
+	if !filepath.IsAbs(home) || strings.ContainsAny(home, "\r\n\x00") {
+		return fmt.Errorf("invalid guest HOME")
+	}
+	assetsDir := filepath.ToSlash(filepath.Join(home, assetsPath))
+	versionFile := assetsDir + "/.blackburn-assets-version"
+	if !hasCacheStatus || strings.TrimSpace(cacheStatus) != "cached" {
+		sync := "mkdir -p " + quote(assetsDir)
+		for _, name := range names {
+			tempFile := quote(assetsDir+"/."+name+".tmp.") + "$$"
+			sync += " && printf '%s' " + quote(base64.StdEncoding.EncodeToString(assets[name])) + " | /usr/bin/base64 -D > " + tempFile + " && mv -f " + tempFile + " " + quote(assetsDir+"/"+name)
+		}
+		markerTemp := quote(versionFile+".tmp.") + "$$"
+		sync += " && printf '%s' " + quote(version) + " > " + markerTemp + " && mv -f " + markerTemp + " " + quote(versionFile)
+		if _, err = remote(sync); err != nil {
+			return err
+		}
+	}
+	// `ensure-streamer` checks the compiled binary against the guest Xcode toolchain on every start.
 	binary := assetsDir + "/blackburn-sim-stream"
 	out, err := remote("python3 " + quote(assetsDir+"/blackburn-hotreload.py") + " ensure-streamer --src-dir " + quote(assetsDir) + " --out " + quote(binary))
 	if err != nil {

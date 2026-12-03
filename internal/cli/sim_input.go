@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"strings"
@@ -61,6 +62,8 @@ func (a *App) simInteractive(s *Session, args []string) error {
 	if s.DeviceFor("") == "" || s.Stage == "STOPPED" {
 		return fail("SIMULATOR_REQUIRED", "no leased simulator; run blackburn sim up first", 3)
 	}
-	_, err := a.macsim(s, append([]string{"ad"}, input...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
+	defer cancel()
+	_, err := a.simPool(ctx, s, "", append([]string{"agent-device"}, input...)...)
 	return err
 }

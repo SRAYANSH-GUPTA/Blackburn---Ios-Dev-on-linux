@@ -23,7 +23,7 @@ import (
 	"blackburn/internal/config"
 )
 
-var testEP = config.Endpoint{Provider: "macbox", SSH: "macbox", Architecture: "x86_64"}
+var testEP = config.Endpoint{Provider: "blackburn", SSH: "blackburn", Architecture: "x86_64"}
 
 func fixture(t *testing.T, name, contents string) string {
 	t.Helper()

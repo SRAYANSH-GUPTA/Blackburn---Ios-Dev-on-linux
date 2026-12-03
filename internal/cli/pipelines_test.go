@@ -45,8 +45,15 @@ func rnFixture(t *testing.T, expo bool) string {
 }
 func TestPipelineDryRuns(t *testing.T) {
 	native, react, flutter := nativeFixture(t), rnFixture(t, true), ideProject(t)
+	stageDir := t.TempDir()
+	xip, runtime := filepath.Join(stageDir, "Xcode.xip"), filepath.Join(stageDir, "Runtime.dmg")
+	for _, path := range []string{xip, runtime} {
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cases := [][]string{
-		{"toolchain", "sync", "--tools", "--apple-tools", "--pool", "--xcode=/tmp/Xcode.xip", "--runtime=/tmp/Runtime.dmg", "--dry-run", "--json"},
+		{"toolchain", "sync", "--tools", "--apple-tools", "--pool", "--xcode=" + xip, "--runtime=" + runtime, "--dry-run", "--json"},
 		{"toolchain", "repair", "--dry-run", "--json"},
 		{"rn", "prebuild", "--dir=" + react, "--clean", "--pods", "--rn-from-source", "--dry-run", "--json"},
 		{"rn", "build", "--dir=" + react, "--scheme=Demo", "--xcconfig=Build.xcconfig", "--configuration=Release", "--target=device", "--port=8201", "--dry-run", "--json"},

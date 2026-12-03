@@ -1,0 +1,706 @@
+diff --git a/crates/reims-vgpu-window/src/env.rs b/crates/reims-vgpu-window/src/env.rs
+index e73d36f..f0e2c02 100644
+--- a/crates/reims-vgpu-window/src/env.rs
++++ b/crates/reims-vgpu-window/src/env.rs
+@@ -14,7 +14,13 @@
+ //!   no window ever captures the keyboard or the pointer ([`crate::capture`]). `1`, `true`,
+ //!   `yes` or `on` turns it on. Default: [`CAPTURE_DEFAULT`]. reims-ctl sets it from a VM's
+ //!   settings.
++//! - `REIMS_VGPU_CLOSE_POLICY=detach` makes a native Linux window close hide its live shell
++//!   instead of asking QEMU to power off. `REIMS_VGPU_VIEW_STATE` names the bounded file polled
++//!   for `visible` or `hidden` state. Other close-policy values keep confirmation behavior.
+ 
++use std::fs::File;
++use std::io::{self, Read};
++use std::path::PathBuf;
+ use std::sync::OnceLock;
+ 
+ /// The borderless switch's variable.
+@@ -25,6 +31,11 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
+ pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
+ /// The capture switch's variable.
+ pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
++/// Whether closing a native window detaches instead of asking the host to stop.
++pub const CLOSE_POLICY_VAR: &str = "REIMS_VGPU_CLOSE_POLICY";
++/// The atomically replaced file controlling native visibility.
++pub const VIEW_STATE_VAR: &str = "REIMS_VGPU_VIEW_STATE";
++const MAX_VIEW_STATE_BYTES: usize = 64;
+ 
+ /// Whether a click into the image captures input where the capture switch is unset.
+ pub const CAPTURE_DEFAULT: bool = true;
+@@ -40,6 +51,10 @@ pub struct Settings {
+     pub window_impl: WindowImpl,
+     /// Whether a click into the image captures input; off, nothing ever does.
+     pub capture: bool,
++    /// Whether closing a native window detaches it from presentation.
++    pub detach_close: bool,
++    /// Live visibility state path, if configured.
++    pub view_state: Option<PathBuf>,
+ }
+ 
+ impl Default for Settings {
+@@ -49,6 +64,8 @@ impl Default for Settings {
+             screens: Vec::new(),
+             window_impl: WindowImpl::AppKit,
+             capture: CAPTURE_DEFAULT,
++            detach_close: false,
++            view_state: None,
+         }
+     }
+ }
+@@ -92,6 +109,48 @@ pub fn parse_capture(value: Option<&str>) -> bool {
+     }
+ }
+ 
++/// Whether the close policy selects detach; unknown values preserve confirmation.
++pub fn parse_detach_close(value: Option<&str>) -> bool {
++    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("detach"))
++}
++
++/// Parses the bounded view-state protocol: exactly `visible` or `hidden`, optionally followed by
++/// one newline.
++pub fn parse_view_state(bytes: &[u8]) -> Option<bool> {
++    if bytes.len() > MAX_VIEW_STATE_BYTES {
++        return None;
++    }
++    let value = std::str::from_utf8(bytes).ok()?;
++    match value.strip_suffix('\n').unwrap_or(value) {
++        "visible" => Some(true),
++        "hidden" => Some(false),
++        _ => None,
++    }
++}
++
++/// Reads one bounded state value. Invalid and oversized files are errors, never visibility
++/// changes.
++pub fn read_view_state(path: &std::path::Path) -> io::Result<bool> {
++    let file = File::open(path)?;
++    let mut bytes = Vec::with_capacity(MAX_VIEW_STATE_BYTES + 1);
++    file.take((MAX_VIEW_STATE_BYTES + 1) as u64)
++        .read_to_end(&mut bytes)?;
++    parse_view_state(&bytes)
++        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid view state"))
++}
++
++/// The initial state is visible when the file is missing or invalid.
++pub fn initial_visible() -> bool {
++    if !settings().detach_close {
++        return true;
++    }
++    settings()
++        .view_state
++        .as_deref()
++        .and_then(|path| read_view_state(path).ok())
++        .unwrap_or(true)
++}
++
+ /// Whether a switch's value turns it on.
+ fn parse_switch(value: &str) -> bool {
+     let value = value.trim();
+@@ -126,6 +185,8 @@ pub fn settings() -> &'static Settings {
+         Settings {
+             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
++            detach_close: parse_detach_close(var(CLOSE_POLICY_VAR).as_deref()),
++            view_state: var(VIEW_STATE_VAR).map(PathBuf::from),
+             ..parse(borderless.as_deref(), screens.as_deref())
+         }
+     })
+@@ -198,6 +259,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn detach_policy_and_bounded_view_state_are_strict() {
++        assert!(parse_detach_close(Some(" detach ")));
++        assert!(parse_detach_close(Some("DETACH")));
++        assert!(!parse_detach_close(None));
++        assert!(!parse_detach_close(Some("poweroff")));
++        assert_eq!(parse_view_state(b"visible\n"), Some(true));
++        assert_eq!(parse_view_state(b"hidden"), Some(false));
++        assert_eq!(parse_view_state(b"visible\n\n"), None);
++        assert_eq!(
++            parse_view_state(&vec![b'x'; MAX_VIEW_STATE_BYTES + 1]),
++            None
++        );
++    }
++
+     /// The settings are read once and kept
+     #[test]
+     fn the_settings_are_read_once() {
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+index 909fae9..2b294aa 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+@@ -182,6 +182,7 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) ->
+     let size = windowed_size(display, mode);
+     let min = units_of(display).min_content();
+     let title = c_string(window.title());
++    let visible = crate::env::initial_visible();
+     let flags = SDL_WINDOW_VULKAN
+         | SDL_WINDOW_HIGH_PIXEL_DENSITY
+         | SDL_WINDOW_RESIZABLE
+@@ -200,14 +201,16 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) ->
+         if borderless {
+             SDL_SetWindowFullscreen(sdl, true);
+         }
+-        SDL_ShowWindow(sdl);
++        if visible {
++            SDL_ShowWindow(sdl);
++        }
+     }
+     // SAFETY: `sdl` is the window just made, on this thread; a borderless one is full screen once
+     // shown (SDL applies the full screen asked of a hidden window as it shows it).
+     #[cfg(target_os = "windows")]
+     let full_screen = unsafe { super::super::windows::FullScreenMark::of(sdl, window.title()) };
+     window.surface().set_target(Target(sdl));
+-    window.surface().set_visible(true);
++    window.surface().set_visible(visible);
+     log::debug!(
+         target: "reims_vgpu_window",
+         "window {:?} on screen {}",
+@@ -239,6 +242,52 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) ->
+     })
+ }
+ 
++/// Shows or hides a retained shell on the SDL UI thread, keeping rendering in step with SDL.
++pub(crate) fn set_visible(shell: &mut Shell, visible: bool) {
++    if shell.closed || shell.view_visible == visible {
++        return;
++    }
++    if shell.visibility_failed == Some(visible) {
++        return;
++    }
++    // SAFETY: SDL's video and this window belong to this UI thread.
++    let changed = unsafe {
++        if visible {
++            SDL_ShowWindow(shell.sdl)
++        } else {
++            SDL_HideWindow(shell.sdl)
++        }
++    };
++    if !changed {
++        shell.visibility_failed = Some(visible);
++        shell::refused(
++            if visible {
++                "show window"
++            } else {
++                "hide window"
++            },
++            shell.window.title(),
++        );
++        return;
++    }
++    shell.visibility_failed = None;
++    shell.view_visible = visible;
++    shell.shown = None;
++    shell.window.surface().set_visible(visible);
++}
++
++/// Cancels an overlay question before an external hide; no close callback is sent.
++pub(crate) fn cancel_question(shell: &mut Shell) {
++    #[cfg(target_os = "linux")]
++    if let Some(question) = shell.os.question.take() {
++        shell.window.surface().set_overlay(None);
++        shell.input.0.question_answered();
++        shell.refresh_cursor();
++        let ids = question.ids;
++        super::ui::post(move || shell::answered(&ids, Answer::Cancel));
++    }
++}
++
+ /// Resizes a window following the guest's mode for `mode`, as it would open on its screen.
+ pub(crate) fn follow(shell: &mut Shell, mode: (u16, u16), _taken: &[Frame]) {
+     let size = windowed_size(shell.os.display, mode);
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+index 2d3b61f..f71ca45 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/ui.rs
+@@ -38,9 +38,10 @@
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::ffi::CStr;
++use std::path::PathBuf;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU32, Ordering};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use reims_vgpu_vulkan::core::rt::spawn_named;
+ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+@@ -59,7 +60,9 @@ const STACK: usize = 1024 * 1024;
+ /// How long a look at the host's screens waits for the UI thread's first snapshot.
+ const FIRST_SNAPSHOT: Duration = Duration::from_secs(1);
+ 
+-/// How long the UI thread waits in SDL at most before it looks at its work again, in ms.
++/// How long the UI thread waits before polling a configured view-state file, in ms.
++const VIEW_POLL_MS: i32 = 100;
++/// How long the UI thread waits when no view-state file is configured, in ms.
+ const WAIT_MS: i32 = 1000;
+ 
+ /// Work for the UI thread.
+@@ -98,6 +101,59 @@ static SCREENS: Mutex<Option<Vec<HostScreen>>> = Mutex::new(None);
+ /// Signalled when a snapshot is taken.
+ static SCREENS_TAKEN: Condvar = Condvar::new();
+ 
++/// The view-state file is read on a monotonic deadline, even when SDL is quiet.
++struct ViewPoll {
++    path: Option<PathBuf>,
++    last: Option<bool>,
++    next: Instant,
++    last_error: Option<std::io::ErrorKind>,
++}
++
++impl ViewPoll {
++    fn new() -> Self {
++        Self {
++            path: crate::env::settings().view_state.clone(),
++            last: None,
++            next: Instant::now(),
++            last_error: None,
++        }
++    }
++
++    fn poll(&mut self) {
++        let now = Instant::now();
++        if self.path.is_none() || now < self.next {
++            return;
++        }
++        self.next = now + Duration::from_millis(VIEW_POLL_MS as u64);
++        let Some(path) = self.path.as_deref() else {
++            return;
++        };
++        match crate::env::read_view_state(path) {
++            Ok(visible) => {
++                self.last_error = None;
++                if self.last != Some(visible) || crate::sdl::shell::desired_hidden() != !visible {
++                    self.last = Some(visible);
++                    crate::sdl::shell::apply_view_state(visible);
++                }
++            }
++            Err(err) => {
++                if self.last_error != Some(err.kind()) {
++                    log::warn!(target: "reims_vgpu_window", "could not read view state {}: {err}", path.display());
++                    self.last_error = Some(err.kind());
++                }
++            }
++        }
++    }
++
++    fn wait_ms(&self) -> i32 {
++        if self.path.is_none() {
++            return WAIT_MS;
++        }
++        let remaining = self.next.saturating_duration_since(Instant::now());
++        (remaining.as_millis().max(1) as i32).min(VIEW_POLL_MS)
++    }
++}
++
+ thread_local! {
+     /// Whether this thread is the UI thread.
+     static ON_UI: Cell<bool> = const { Cell::new(false) };
+@@ -177,9 +233,10 @@ pub(crate) fn screens() -> Vec<HostScreen> {
+ }
+ 
+ /// SDL's settings (the module doc).
+-const HINTS: [(&CStr, &CStr); 6] = [
++const HINTS: [(&CStr, &CStr); 7] = [
+     (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
+     (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
++    (c"SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", c"0"),
+     (c"SDL_APP_ID", c"reims-vgpu"),
+     (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
+     (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
+@@ -281,19 +338,22 @@ fn run(sink: Option<Arc<dyn FrameSink>>) {
+     }
+     snapshot_screens();
+     QUEUE.lock().phase = Phase::Running;
++    let mut view_poll = ViewPoll::new();
+     loop {
+         run_jobs();
++        view_poll.poll();
+         // SAFETY: an all-zero event is a valid one for SDL to fill.
+         let mut event: SDL_Event = unsafe { std::mem::zeroed() };
+         // SAFETY: SDL's video runs on this thread.
+-        if unsafe { SDL_WaitEventTimeout(&mut event, WAIT_MS) } {
++        if unsafe { SDL_WaitEventTimeout(&mut event, view_poll.wait_ms()) } {
+             dispatch(&event);
+             // SAFETY: as above.
+             while unsafe { SDL_PollEvent(&mut event) } {
++                view_poll.poll();
+                 dispatch(&event);
+             }
+-            crate::sdl::shell::batch_over();
+         }
++        crate::sdl::shell::batch_over();
+     }
+ }
+ 
+@@ -439,4 +499,72 @@ mod tests {
+                 .any(|&(name, _)| name == c"SDL_MOUSE_DPI_SCALE_CURSORS")
+         );
+     }
++
++    #[test]
++    fn sdl_does_not_minimize_on_focus_loss() {
++        assert!(
++            HINTS
++                .iter()
++                .any(|&(name, value)| name == c"SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS" && value == c"0")
++        );
++    }
++
++    #[test]
++    fn view_poll_reapplies_visible_when_desired_hidden_diverges() {
++        let dir = std::env::temp_dir().join(format!("reims-reapply-{}", std::process::id()));
++        let path = dir.join("view-state");
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(&path, b"visible\n").unwrap();
++        crate::sdl::shell::apply_view_state(true);
++        let mut poll = ViewPoll {
++            path: Some(path.clone()),
++            last: Some(true),
++            next: Instant::now(),
++            last_error: None,
++        };
++        // Simulate local close_requested detaching while the file still holds "visible".
++        crate::sdl::shell::apply_view_state(false);
++        assert!(crate::sdl::shell::desired_hidden());
++        poll.poll();
++        assert!(!crate::sdl::shell::desired_hidden());
++        assert_eq!(poll.last, Some(true));
++        crate::sdl::shell::apply_view_state(true);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn view_poll_wait_is_bounded_and_keeps_idle_wait_without_a_path() {
++        let mut poll = ViewPoll::new();
++        assert!(poll.wait_ms() <= WAIT_MS);
++        poll.path = Some(PathBuf::from("/nonexistent/view-state"));
++        poll.next = Instant::now() + Duration::from_secs(1);
++        assert!(poll.wait_ms() <= VIEW_POLL_MS);
++    }
++
++    #[test]
++    fn view_poll_tracks_only_new_valid_contents_and_keeps_last_state_on_read_error() {
++        let dir = std::env::temp_dir().join(format!("reims-poll-{}", std::process::id()));
++        let path = dir.join("view-state");
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(&path, b"visible\n").unwrap();
++        let mut poll = ViewPoll {
++            path: Some(path.clone()),
++            last: None,
++            next: Instant::now(),
++            last_error: None,
++        };
++        poll.poll();
++        assert_eq!(poll.last, Some(true));
++        std::fs::write(&path, b"hidden\n").unwrap();
++        poll.next = Instant::now();
++        poll.poll();
++        assert_eq!(poll.last, Some(false));
++        std::fs::remove_file(&path).unwrap();
++        poll.next = Instant::now();
++        poll.poll();
++        assert_eq!(poll.last, Some(false));
++        let _ = std::fs::remove_dir_all(dir);
++    }
+ }
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index a13c1b6..d4bc89b 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -23,11 +23,9 @@
+ //! points, else its screen's content scale), and the render thread draws a changed one: the
+ //! drawable is the window's size in pixels, one pixel per screen pixel at any scale.
+ //!
+-//! **Events.** Closing the window (its close button, or the keyboard's or the window system's
+-//! close) lets its input go and asks the person, in the OS's own dialog over the window
+-//! ([`os::ask`]), whether to turn the VM off (`crate::close`); Turn Off tells the host, which ends
+-//! the VM ([`answered`]), and the window stays open: it closes when the display is released
+-//! ([`close()`]). Losing the keyboard releases the input. The window shown, exposed, hidden,
++//! **Events.** Closing the window releases its input. By default it asks whether to turn the VM
++//! off; on Linux, `REIMS_VGPU_CLOSE_POLICY=detach` hides the retained shell and never calls the
++//! host's close callback. Losing the keyboard releases the input. The window shown, exposed, hidden,
+ //! minimized, restored or covered tells the render thread whether to draw ([`shows`]): nothing is
+ //! presented into a window the person cannot see. On Wayland a covered window is one the
+ //! compositor suspends, whose FIFO present would wait for a frame callback that never comes, on
+@@ -47,7 +45,12 @@
+ //! destroyed once the OS lets it go ([`os::close`]): on Linux once its render thread has let its
+ //! swapchain and Vulkan surface go too ([`released`]), whichever of the two comes last.
+ 
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
++use std::fs::{self, OpenOptions};
++use std::io::Write;
++#[cfg(unix)]
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::Path;
+ use std::sync::Arc;
+ 
+ use sdl3_sys::everything::*;
+@@ -93,9 +96,13 @@ pub(crate) struct Shell {
+     pub(crate) closed: bool,
+     /// Whether the events of the batch SDL is handing over show the window or hide it, the last
+     /// of them, applied once the batch is over ([`batch_over`]); `None` where none said.
+-    shown: Option<bool>,
++    pub(crate) shown: Option<bool>,
+     /// Its render thread has let its surface go.
+     released: bool,
++    /// The native window's last successfully applied visibility.
++    pub(crate) view_visible: bool,
++    /// A failed visibility request is not retried every idle poll.
++    pub(crate) visibility_failed: Option<bool>,
+ }
+ 
+ /// What an OS made of a window that opened.
+@@ -113,6 +120,13 @@ pub(crate) struct Opened {
+ thread_local! {
+     /// The windows open, on SDL's thread.
+     static OPEN: RefCell<Vec<Shell>> = const { RefCell::new(Vec::new()) };
++    /// External desired state; event batches cannot override a requested detach.
++    static DESIRED_HIDDEN: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Whether the native viewer was explicitly detached via close policy or `view-state`.
++pub(crate) fn desired_hidden() -> bool {
++    DESIRED_HIDDEN.with(Cell::get)
+ }
+ 
+ /// Runs `f` on window `id`'s shell, if it is open.
+@@ -183,6 +197,8 @@ pub(crate) fn open(window: &Arc<Window>) {
+             closed: false,
+             shown: None,
+             released: false,
++            view_visible: crate::env::initial_visible(),
++            visibility_failed: None,
+         });
+     });
+     with_shell(window.id(), |shell| {
+@@ -285,19 +301,68 @@ pub(crate) fn screens_changed() {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum BatchVisibilityAction {
++    None,
++    HideWindow,
++    SetSurfaceVisible(bool),
++}
++
++fn batch_visibility_action(
++    closed: bool,
++    desired_hidden: bool,
++    view_visible: bool,
++    shown: Option<bool>,
++) -> BatchVisibilityAction {
++    if closed {
++        BatchVisibilityAction::None
++    } else if desired_hidden {
++        BatchVisibilityAction::HideWindow
++    } else if let Some(visible) = shown
++        && view_visible
++    {
++        BatchVisibilityAction::SetSurfaceVisible(visible)
++    } else {
++        BatchVisibilityAction::None
++    }
++}
++
+ /// SDL has handed over every event it had queued: each window that an event of the batch showed
+ /// or hid is drawn or not as the last of them said. SDL sends a suspended Wayland window whose
+ /// size changes `EXPOSED` and then `OCCLUDED` back to back, so a window woken at the first would
+ /// present into a surface the compositor does not show, which under FIFO blocks the present
+-/// until it shows again.
++/// until it shows again. Compositor occlusion only pauses Vulkan surface presentation and never
++/// hides the SDL window itself.
+ pub(crate) fn batch_over() {
++    let desired_hidden = desired_hidden();
+     OPEN.with(|open| {
+         for shell in open.borrow_mut().iter_mut() {
+-            if let Some(shown) = shell.shown.take()
+-                && !shell.closed
+-            {
+-                shell.window.surface().set_visible(shown);
++            let shown = shell.shown.take();
++            match batch_visibility_action(shell.closed, desired_hidden, shell.view_visible, shown) {
++                BatchVisibilityAction::HideWindow => set_window_visible(shell, false),
++                BatchVisibilityAction::SetSurfaceVisible(visible) => {
++                    shell.window.surface().set_visible(visible);
++                }
++                BatchVisibilityAction::None => {}
++            }
++        }
++    });
++}
++
++/// Applies a file-controlled visibility change on SDL's UI thread.
++pub(crate) fn apply_view_state(visible: bool) {
++    DESIRED_HIDDEN.with(|hidden| hidden.set(!visible));
++    OPEN.with(|open| {
++        for shell in open.borrow_mut().iter_mut() {
++            if shell.closed {
++                continue;
+             }
++            if !visible {
++                #[cfg(target_os = "linux")]
++                os::cancel_question(shell);
++            }
++            shell.visibility_failed = None;
++            set_window_visible(shell, visible);
+         }
+     });
+ }
+@@ -411,17 +476,25 @@ impl Shell {
+         }
+     }
+ 
+-    /// The person closed the window: the input lets go ([`os::Input::close_requested`]), and the
+-    /// person is asked whether to turn the VM off ([`close_asked`]), where the host would hear of
+-    /// it; Turn Off tells the host, which ends the VM ([`answered`]). The window stays until the
+-    /// display's release closes it.
++    /// A user close releases input, then asks for power-off or detaches the retained shell by
++    /// policy.
+     pub(crate) fn close_requested(&mut self) {
+         log::info!(
+             target: "reims_vgpu_window",
+             "window {:?}: closed by the person",
+             self.window.title()
+         );
+-        close_asked(self, close::request);
++        if detach_close_enabled() {
++            let_go_for_close(self);
++            DESIRED_HIDDEN.with(|hidden| hidden.set(true));
++            if let Some(path) = crate::env::settings().view_state.as_deref()
++                && let Err(err) = save_hidden(path)
++            {
++                log::warn!(target: "reims_vgpu_window", "could not persist detached view state: {err}");
++            }
++        } else {
++            close_asked(self, close::request);
++        }
+     }
+ 
+     /// Sends what the input queued to the host's callbacks, while the window has them, and has
+@@ -551,6 +624,57 @@ impl Shell {
+     }
+ }
+ 
++fn detach_close_enabled() -> bool {
++    detaches(
++        cfg!(target_os = "linux"),
++        crate::env::settings().detach_close,
++    )
++}
++
++fn detaches(is_linux: bool, policy: bool) -> bool {
++    is_linux && policy
++}
++
++fn set_window_visible(shell: &mut Shell, visible: bool) {
++    #[cfg(not(target_os = "macos"))]
++    os::set_visible(shell, visible);
++    #[cfg(target_os = "macos")]
++    {
++        shell.view_visible = visible;
++        shell.window.surface().set_visible(visible);
++    }
++}
++
++/// Atomically records a user close so the next poll cannot restore stale `visible` state.
++fn save_hidden(path: &Path) -> std::io::Result<()> {
++    let parent = path.parent().unwrap_or_else(|| Path::new("."));
++    fs::create_dir_all(parent)?;
++    let name = path.file_name().unwrap_or_default().to_string_lossy();
++    let temporary = parent.join(format!(
++        ".{name}.{}-{}.tmp",
++        std::process::id(),
++        std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_nanos()
++    ));
++    let mut options = OpenOptions::new();
++    options.create_new(true).write(true);
++    #[cfg(unix)]
++    options.mode(0o600);
++    let result = (|| {
++        let mut file = options.open(&temporary)?;
++        file.write_all(b"hidden\n")?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(&temporary, path)
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(temporary);
++    }
++    result
++}
++
+ /// What a window's refresh does to SDL's cursor.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum CursorStep {
+@@ -780,6 +904,60 @@ fn ended(c: &mut impl Closing) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn detach_state_is_atomically_persisted() {
++        let dir = std::env::temp_dir().join(format!("reims-view-state-{}", std::process::id()));
++        let path = dir.join("view-state");
++        let _ = std::fs::remove_dir_all(&dir);
++        save_hidden(&path).unwrap();
++        assert_eq!(std::fs::read(&path).unwrap(), b"hidden\n");
++        assert!(
++            std::fs::read_dir(&dir)
++                .unwrap()
++                .all(|entry| entry.unwrap().file_name() == "view-state")
++        );
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn only_linux_detach_policy_bypasses_the_confirmation_path() {
++        assert!(detaches(true, true));
++        assert!(!detaches(true, false));
++        assert!(!detaches(false, true));
++    }
++
++    #[test]
++    fn compositor_occlusion_only_toggles_surface_not_sdl_window() {
++        assert_eq!(
++            batch_visibility_action(false, false, true, Some(false)),
++            BatchVisibilityAction::SetSurfaceVisible(false)
++        );
++        assert_eq!(
++            batch_visibility_action(false, false, true, Some(true)),
++            BatchVisibilityAction::SetSurfaceVisible(true)
++        );
++        assert_eq!(
++            batch_visibility_action(false, false, true, None),
++            BatchVisibilityAction::None
++        );
++    }
++
++    #[test]
++    fn desired_hidden_hides_window_and_suppresses_expose() {
++        assert_eq!(
++            batch_visibility_action(false, true, true, Some(true)),
++            BatchVisibilityAction::HideWindow
++        );
++        assert_eq!(
++            batch_visibility_action(false, false, false, Some(true)),
++            BatchVisibilityAction::None
++        );
++        assert_eq!(
++            batch_visibility_action(true, true, true, Some(true)),
++            BatchVisibilityAction::None
++        );
++    }
++
+     /// Only the window the pointer is in sets SDL's cursor, which is the process's: another
+     /// window's refresh leaves it as it is, whatever it shows
+     #[test]

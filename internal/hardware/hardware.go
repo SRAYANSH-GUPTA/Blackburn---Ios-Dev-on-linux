@@ -209,7 +209,7 @@ func Probe(root string) (Report, error) {
 	for _, d := range devices {
 		rel, _ := filepath.Rel(root, d)
 		ven := read(root, rel+"/vendor")
-		if (ven != "0x8086" && ven != "0x1002") || !strings.HasPrefix(read(root, rel+"/class"), "0x03") {
+		if (ven != "0x8086" && ven != "0x1002" && ven != "0x10de") || !strings.HasPrefix(read(root, rel+"/class"), "0x03") {
 			continue
 		}
 		id := read(root, rel+"/device")
@@ -219,11 +219,13 @@ func Probe(root string) (Report, error) {
 			if family == "" {
 				family = "Intel display (unclassified)"
 			}
-		} else {
+		} else if ven == "0x1002" {
 			family = amdFamilies[id]
 			if family == "" {
 				family = "AMD Radeon (unclassified)"
 			}
+		} else {
+			family = "NVIDIA display (unclassified)"
 		}
 		driver, _ := os.Readlink(filepath.Join(d, "driver"))
 		r.GPUs = append(r.GPUs, GPU{PCI: filepath.Base(d), Vendor: ven, Device: id, Family: family, Driver: filepath.Base(driver)})

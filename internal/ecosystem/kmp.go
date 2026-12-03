@@ -111,7 +111,7 @@ func ssh(ep config.Endpoint, script string) []string {
 	return []string{"ssh", "-o", "BatchMode=yes", "--", ep.SSH, "set -eu\n" + script}
 }
 func validateEndpoint(ep config.Endpoint) error {
-	if ep.Provider != "macbox" && ep.Provider != "remote-mac" {
+	if !ep.IsMacHost() {
 		return errors.New("endpoint must provide macOS over SSH")
 	}
 	if !regexp.MustCompile(`^[A-Za-z0-9_@][A-Za-z0-9_.@-]*$`).MatchString(ep.SSH) {

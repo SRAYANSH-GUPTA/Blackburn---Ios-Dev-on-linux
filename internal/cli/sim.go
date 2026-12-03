@@ -4,78 +4,26 @@ import (
 	"context"
 	"debug/macho"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
-	"syscall"
 )
 
-func (a *App) macsimStateDir(s *Session) string {
-	if state := a.env("MAC_SIM_STATE_DIR", ""); state != "" {
-		return state
-	}
-	if s.Endpoint.Provider == "remote-mac" {
-		return filepath.Join(a.StateDir, "sim", s.Profile.Endpoint)
-	}
-	base := a.env("XDG_STATE_HOME", "")
-	if base == "" {
-		base = filepath.Join(a.env("HOME", os.Getenv("HOME")), ".local", "state")
-	}
-	state := filepath.Join(base, "macbox", "mac-sim")
-	if host := s.Endpoint.SSH; host != "" && host != "macbox" {
-		state += "-" + regexp.MustCompile(`[^A-Za-z0-9._-]+`).ReplaceAllString(host, "-")
-	}
-	return state
-}
 func (a *App) hasLocalSimClaims(s *Session) bool {
-	files, _ := filepath.Glob(filepath.Join(a.macsimStateDir(s), "claims", "*"))
-	return len(files) > 0
+	return a.simManager(*s, "", s.Endpoint.IsMacHost() && !s.Endpoint.IsLocalVM() || s.Profile.Presentation != "none").HasClaims()
 }
 func (a *App) clearLocalSimClaims(s *Session) error {
-	state := a.macsimStateDir(s)
-	if err := os.MkdirAll(state, 0700); err != nil {
-		return err
+	if !s.Endpoint.IsMacHost() {
+		return nil
 	}
-	f, err := os.OpenFile(filepath.Join(state, "pool.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	for _, pattern := range []string{"claims/*", "holders/*", "*/app", "*/idle-shutdown"} {
-		files, err := filepath.Glob(filepath.Join(state, pattern))
-		if err != nil {
-			return err
-		}
-		for _, path := range files {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
-	return nil
+	return a.simManager(*s, "", false).ClearClaims()
 }
 func (a *App) registerSimHolder(s *Session, udid string) func() {
-	dir := filepath.Join(a.macsimStateDir(s), "holders")
-	if udid == "" || strings.ContainsAny(udid, "/\\\x00") {
-		return func() {}
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		fmt.Fprintln(a.Err, err)
-		return func() {}
-	}
-	path := filepath.Join(dir, strings.ToUpper(udid)+"."+strconv.Itoa(os.Getpid()))
-	if err := os.WriteFile(path, nil, 0600); err != nil {
-		fmt.Fprintln(a.Err, err)
-	}
-	return func() { _ = os.Remove(path) }
+	return a.simManager(*s, "", s.Endpoint.IsMacHost() && !s.Endpoint.IsLocalVM() || s.Profile.Presentation != "none").RegisterHolder(udid)
 }
 
 var simulatorIdentifier = regexp.MustCompile(`^(?:[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)$`)
@@ -93,7 +41,7 @@ func extractValidUDID(out string) string {
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(line, "Warning:") || strings.HasPrefix(line, "mac-sim:") || strings.HasPrefix(line, "T3 Code:") || strings.HasPrefix(line, "Pseudo-terminal") {
+		if strings.HasPrefix(line, "Warning:") || strings.HasPrefix(line, "blackburn-sim:") || strings.HasPrefix(line, "T3 Code:") || strings.HasPrefix(line, "Pseudo-terminal") {
 			continue
 		}
 		if simulatorIdentifier.MatchString(line) {
@@ -104,24 +52,42 @@ func extractValidUDID(out string) string {
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
-func (a *App) macsim(s *Session, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), a.Timeout)
-	defer cancel()
-	return a.macsimContext(ctx, s, args...)
-}
-func (a *App) macsimContext(ctx context.Context, s *Session, args ...string) (string, error) {
-	return a.macsimContextFor(ctx, s, "", args...)
-}
-func (a *App) macsimContextFor(ctx context.Context, s *Session, dir string, args ...string) (string, error) {
-	state := a.macsimStateDir(s)
-	env := append(append([]string{}, a.Env...), "MAC_SIM_HOST="+s.Endpoint.SSH, "MACBOX_SSH_HOST="+s.Endpoint.SSH, "MAC_SIM_STATE_DIR="+state)
-	if s.Endpoint.Provider == "remote-mac" || s.Profile.Presentation != "none" {
-		env = append(env, "MAC_SIM_KEEP_SIMULATOR_APP=1")
+func (a *App) simPool(ctx context.Context, s *Session, dir string, args ...string) (string, error) {
+	manager := a.simManager(*s, dir, s.Endpoint.IsMacHost() && !s.Endpoint.IsLocalVM() || s.Profile.Presentation != "none")
+	if len(args) == 0 {
+		return "", errors.New("simulator operation required")
 	}
-	if dev := s.DeviceFor(dir); dev != "" {
-		env = append(env, "MAC_SIM_DEVICE="+dev)
+	switch args[0] {
+	case "up":
+		return manager.Up(ctx)
+	case "udid":
+		return manager.UDID(ctx)
+	case "status":
+		status, err := manager.Status(ctx)
+		if err != nil {
+			return "", err
+		}
+		b, err := json.MarshalIndent(status, "", "  ")
+		return string(b), err
+	case "down":
+		return "", manager.Down(ctx)
+	case "release-all":
+		return "", manager.ReleaseAll(ctx)
+	case "shot":
+		if len(args) != 2 {
+			return "", errors.New("sim shot requires an output path")
+		}
+		return "", manager.Shot(ctx, args[1])
+	case "install":
+		if len(args) != 2 {
+			return "", errors.New("sim install requires an app path")
+		}
+		return "", manager.Install(ctx, args[1])
+	case "agent-device":
+		return manager.AgentDevice(ctx, args[1:]...)
+	default:
+		return "", fmt.Errorf("unsupported simulator pool operation %q", args[0])
 	}
-	return a.Run(ctx, append([]string{filepath.Join(a.Root, "macbox/sims/bin/mac-sim")}, args...), env)
 }
 func (a *App) sim(s *Session, args []string) error {
 	return a.simContext(context.Background(), s, args)
@@ -201,26 +167,18 @@ func (a *App) simFor(ctx context.Context, s *Session, args []string, dir string)
 			}
 			rollbackCtx, cancel := context.WithTimeout(context.Background(), a.Timeout)
 			defer cancel()
-			_, _ = a.macsimContextFor(rollbackCtx, s, dir, "down")
+			_ = a.simManager(*s, dir, s.Endpoint.IsMacHost() && !s.Endpoint.IsLocalVM() || s.Profile.Presentation != "none").Down(rollbackCtx)
 			*s = before
 		}
-		out, e = a.macsimContextFor(ctx, s, dir, "up")
+		out, e = a.simPool(ctx, s, dir, "up")
 		if e == nil {
 			device := extractValidUDID(out)
 			if device == "" {
-				raw, err := a.macsimContextFor(ctx, s, dir, "udid")
-				if err != nil {
-					rollback()
-					return err
-				}
-				device = extractValidUDID(raw)
-			}
-			if device == "" {
 				rollback()
-				return errors.New("mac-sim returned an invalid UDID")
+				return errors.New("simulator pool returned an invalid UDID")
 			}
 			s.SetDeviceFor(dir, device)
-			if s.Endpoint.Provider == "macbox" && s.Profile.Presentation != "none" {
+			if s.Endpoint.IsLocalVM() && s.Profile.Presentation != "none" {
 				if _, err := a.sshContext(ctx, s.Endpoint, "open -a Simulator --args -CurrentDeviceUDID "+quote(device)); err != nil {
 					rollback()
 					return err
@@ -234,7 +192,7 @@ func (a *App) simFor(ctx context.Context, s *Session, args []string, dir string)
 			fmt.Fprintln(a.Out, device)
 		}
 	case "run":
-		device, err := a.macsimContextFor(ctx, s, dir, "udid")
+		device, err := a.simPool(ctx, s, dir, "udid")
 		if err != nil {
 			return err
 		}
@@ -244,9 +202,9 @@ func (a *App) simFor(ctx context.Context, s *Session, args []string, dir string)
 		}
 		out, e = a.ssh(s.Endpoint, "xcrun simctl launch "+quote(device)+" "+quote(args[0]))
 	case "status":
-		out, e = a.macsimContextFor(ctx, s, dir, "status")
+		out, e = a.simPool(ctx, s, dir, "status")
 	case "down":
-		out, e = a.macsimContextFor(ctx, s, dir, "down")
+		out, e = a.simPool(ctx, s, dir, "down")
 		if e == nil {
 			s.ClearDeviceFor(dir)
 			if len(s.ProjectDevices) == 0 {
@@ -254,8 +212,10 @@ func (a *App) simFor(ctx context.Context, s *Session, args []string, dir string)
 			}
 			e = a.save(*s)
 		}
-	default:
-		out, e = a.macsimContextFor(ctx, s, dir, append([]string{op}, args...)...)
+	case "shot":
+		out, e = a.simPool(ctx, s, dir, "shot", args[0])
+	case "install":
+		out, e = a.simPool(ctx, s, dir, "install", args[0])
 	}
 	if op != "up" {
 		fmt.Fprint(a.Out, out)

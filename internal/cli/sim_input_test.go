@@ -33,20 +33,25 @@ func TestSimulatorInteractionsUseLeasedDevice(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"touch", "12", "34"}, "ad press 12.000 34.000"},
-		{[]string{"tap", "label=Save"}, "ad click label=Save"},
-		{[]string{"key", "home"}, "ad home"},
-		{[]string{"key", "return"}, "ad type \n"},
-		{[]string{"key", "backspace"}, "ad type \b"},
-		{[]string{"key", "tab"}, "ad type \t"},
-		{[]string{"key", "Z"}, "ad type Z"},
-		{[]string{"text", "hello world"}, "ad type hello world"},
+		{[]string{"touch", "12", "34"}, "'press' '12.000' '34.000'"},
+		{[]string{"tap", "label=Save"}, "'click' 'label=Save'"},
+		{[]string{"key", "home"}, "'home'"},
+		{[]string{"key", "return"}, "'type' '\n'"},
+		{[]string{"key", "backspace"}, "'type' '\b'"},
+		{[]string{"key", "tab"}, "'type' '\t'"},
+		{[]string{"key", "Z"}, "'type' 'Z'"},
+		{[]string{"text", "hello world"}, "'type' 'hello world'"},
 	} {
 		a, _, calls := testApp(t)
 		c := config.Defaults()
-		if err := a.save(Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"], Device: "SIM-1", Stage: "SIM_READY"}); err != nil {
+		s := Session{Mode: "headless", Profile: c.Profiles["headless"], Endpoint: c.Endpoints["local"], Device: "SIM-1", Stage: "SIM_READY"}
+		if err := a.save(s); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := a.simManager(s, "", false).Up(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		*calls = nil
 		if exit := a.Main(append([]string{"sim"}, tc.args...)); exit != 0 {
 			t.Fatal(exit, a.Err)
 		}

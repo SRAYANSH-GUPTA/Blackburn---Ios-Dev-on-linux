@@ -76,9 +76,8 @@ func TestTransitionPlanning(t *testing.T) {
 	}
 }
 
-func managedView(t *testing.T, mode string) (*App, *string, *[][]string) {
+func managedView(t *testing.T, mode string) (*App, string, *[][]string) {
 	a, _, calls := testApp(t)
-	// A socket node exercises validation without opening a sandbox-restricted listener.
 	socket := filepath.Join(t.TempDir(), "wayland-test")
 	if err := syscall.Mknod(socket, syscall.S_IFSOCK|0600, 0); err != nil {
 		t.Fatal(err)
@@ -86,39 +85,57 @@ func managedView(t *testing.T, mode string) (*App, *string, *[][]string) {
 	a.Env = append(a.Env, "WAYLAND_DISPLAY="+socket)
 	c := config.Defaults()
 	s := Session{Mode: mode, Profile: c.Profiles[mode], Endpoint: c.Endpoints["local"], Stage: "SIM_READY", Device: "SIM-1"}
-	if e := a.save(s); e != nil {
-		t.Fatal(e)
+	if err := a.save(s); err != nil {
+		t.Fatal(err)
 	}
-	current := s.Profile.Presentation
-	run := a.Run
-	a.Run = func(ctx context.Context, args, env []string) (string, error) {
-		joined := strings.Join(args, " ")
-		if strings.Contains(joined, "macbox/macbox view ") {
-			*calls = append(*calls, append([]string{}, args...))
-			v := args[len(args)-1]
-			if v == "get" {
-				return current + "\n", nil
-			}
-			if v == "capabilities" {
-				return "detach-v1\n", nil
-			}
-			current = v
-			return "", nil
-		}
-		return run(ctx, args, env)
+	path := a.vmPaths(c).ViewStatePath()
+	state := "hidden\n"
+	viewerCap := "headless\n"
+	if s.Profile.Presentation == "native" {
+		state = "visible\n"
+		viewerCap = "native\n"
 	}
-	return a, &current, calls
+	if err := os.WriteFile(path, []byte(state), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.vmPaths(c).ViewerCapabilityPath(), []byte(viewerCap), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return a, path, calls
+}
+
+func readViewer(t *testing.T, path string) string {
+	t.Helper()
+	state, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(state)) == "visible" {
+		return "native"
+	}
+	return "none"
+}
+
+func writeViewer(t *testing.T, path, viewer string) {
+	t.Helper()
+	state := "hidden\n"
+	if viewer == "native" {
+		state = "visible\n"
+	}
+	if err := os.WriteFile(path, []byte(state), 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDetachAndReattachPreserveExecution(t *testing.T) {
 	for _, mode := range []string{"studio"} {
 		t.Run(mode, func(t *testing.T) {
-			a, current, calls := managedView(t, mode)
+			a, viewPath, calls := managedView(t, mode)
 			if a.Main([]string{"view", "detach"}) != 0 {
 				t.Fatal(a.Err)
 			}
-			if *current != "none" {
-				t.Fatal(*current)
+			if got := readViewer(t, viewPath); got != "none" {
+				t.Fatal(got)
 			}
 			s, _ := a.session()
 			if s.Device != "SIM-1" || s.Stage != "SIM_READY" || s.Profile != config.Defaults().Profiles[mode] {
@@ -141,9 +158,9 @@ func TestDetachAndReattachPreserveExecution(t *testing.T) {
 }
 
 func TestViewerStatusObservation(t *testing.T) {
-	a, current, _ := managedView(t, "studio")
+	a, viewPath, _ := managedView(t, "studio")
 	for _, v := range []string{"none", "native"} {
-		*current = v
+		writeViewer(t, viewPath, v)
 		// A fresh buffer is needed for each versioned JSON response.
 		b := new(strings.Builder)
 		a.Out = b
@@ -177,42 +194,40 @@ func TestRestartPermissionAndCapabilitiesBeforeMutation(t *testing.T) {
 	if _, e := os.Stat(filepath.Join(a.StateDir, "view-transition.json")); !os.IsNotExist(e) {
 		t.Fatal("journal changed without restart permission")
 	}
+	baseRun := a.Run
 	a.Run = func(context.Context, []string, []string) (string, error) { return "", errors.New("unpatched") }
 	if a.Main([]string{"view", "set", "native", "--allow-restart"}) == 0 {
 		t.Fatal("unpatched viewer accepted")
 	}
+	a.Run = baseRun
+	_ = os.Remove(a.vmPaths(config.Defaults()).CapabilitiesPath())
+	if exit := a.Main([]string{"view", "set", "native", "--allow-restart"}); exit != 3 {
+		t.Fatalf("expected missing runtime capability exit 3, got %d (%v)", exit, a.Err)
+	}
 }
 
-func TestLiveViewerRollback(t *testing.T) {
-	a, current, _ := managedView(t, "studio")
-	run := a.Run
-	a.Run = func(ctx context.Context, args, env []string) (string, error) {
-		if strings.HasSuffix(strings.Join(args, " "), "view none") {
-			*current = "none"
-			return "", errors.New("failed after detach")
-		}
-		return run(ctx, args, env)
-	}
-	if a.Main([]string{"view", "detach"}) != 5 {
+func TestLiveViewerDetachUpdatesNativeState(t *testing.T) {
+	a, viewPath, _ := managedView(t, "studio")
+	if a.Main([]string{"view", "detach"}) != 0 {
 		t.Fatal(a.Err)
 	}
-	if *current != "native" {
-		t.Fatal("rollback failed", *current)
+	if got := readViewer(t, viewPath); got != "none" {
+		t.Fatal("viewer state:", got)
 	}
-	s, _ := a.session()
-	if s.Viewer != "" || s.Device != "SIM-1" {
-		t.Fatal(s)
+	s, err := a.session()
+	if err != nil || s.Viewer != "none" || s.Device != "SIM-1" {
+		t.Fatal(s, err)
 	}
-	b, _ := os.ReadFile(filepath.Join(a.StateDir, "view-transition.json"))
-	if !strings.Contains(string(b), "rolled_back") {
-		t.Fatal(string(b))
+	b, err := os.ReadFile(filepath.Join(a.StateDir, "view-transition.json"))
+	if err != nil || !strings.Contains(string(b), "committed") {
+		t.Fatal(string(b), err)
 	}
 }
 
 func TestGracefulViewerRestartRestoresLease(t *testing.T) {
-	a, current, calls := managedView(t, "headless")
+	a, viewPath, calls := managedView(t, "headless")
 	a.AvailableMiB = func() int64 { return 100000 }
-	path := filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml")
+	path := filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml")
 	if e := config.Atomic(path, []byte("cpus=4\nmemory_mib=5120\n")); e != nil {
 		t.Fatal(e)
 	}
@@ -228,9 +243,8 @@ func TestGracefulViewerRestartRestoresLease(t *testing.T) {
 				return "mac running\n", nil
 			}
 			return "mac stopped\n", nil
-		case strings.HasSuffix(v, "macbox/macbox up"):
+		case strings.Contains(v, "reims-ctl start mac"):
 			running = true
-			*current = "native"
 		}
 		return run(ctx, args, env)
 	}
@@ -238,7 +252,7 @@ func TestGracefulViewerRestartRestoresLease(t *testing.T) {
 		t.Fatal(a.Err)
 	}
 	s, _ := a.session()
-	if s.Device != "SIM-1" || s.Stage != "SIM_READY" || s.Profile.Memory != 5120 || s.Profile.CPUs != 4 || s.Profile.Presentation != "native" {
+	if s.Device != "SIM-1" || s.Stage != "SIM_READY" || s.Profile.Memory != 5120 || s.Profile.CPUs != 4 || s.Profile.Presentation != "native" || readViewer(t, viewPath) != "native" {
 		t.Fatal(s)
 	}
 	all := ""
@@ -250,7 +264,7 @@ func TestGracefulViewerRestartRestoresLease(t *testing.T) {
 			t.Fatal(want, all)
 		}
 	}
-	if strings.Contains(all, "--force") || strings.Contains(all, "macbox/macbox down") {
+	if strings.Contains(all, "--force") {
 		t.Fatal(all)
 	}
 }
@@ -267,7 +281,7 @@ func TestRestartShutdownTimeoutNeverForcesOrRetries(t *testing.T) {
 		if strings.Contains(v, "shutdown -h now") {
 			shutdowns++
 		}
-		if strings.Contains(v, "--force") || strings.HasSuffix(v, "macbox/macbox up") || strings.Contains(v, "docker stop") {
+		if strings.Contains(v, "--force") || strings.Contains(v, "reims-ctl start mac") || strings.Contains(v, "docker stop") {
 			t.Fatal("timeout mutated execution", v)
 		}
 	}
@@ -281,9 +295,9 @@ func TestRestartShutdownTimeoutNeverForcesOrRetries(t *testing.T) {
 }
 
 func TestRestartFailureRecoversPreviousProfileOnce(t *testing.T) {
-	a, current, _ := managedView(t, "headless")
+	a, viewPath, _ := managedView(t, "headless")
 	a.AvailableMiB = func() int64 { return 100000 }
-	path := filepath.Join(a.home(), "home/.local/share/reims-ctl/vms/mac/vm.toml")
+	path := filepath.Join(a.vmPaths(config.Defaults()).VMDir, "vm.toml")
 	if e := config.Atomic(path, []byte("cpus=4\nmemory_mib=5120\n")); e != nil {
 		t.Fatal(e)
 	}
@@ -300,13 +314,12 @@ func TestRestartFailureRecoversPreviousProfileOnce(t *testing.T) {
 				return "mac running\n", nil
 			}
 			return "mac stopped\n", nil
-		case strings.HasSuffix(v, "macbox/macbox up"):
+		case strings.Contains(v, "reims-ctl start mac"):
 			starts++
 			if starts == 1 {
 				return "", errors.New("new presentation failed")
 			}
 			running = true
-			*current = "none"
 		}
 		return run(ctx, args, env)
 	}
@@ -317,7 +330,7 @@ func TestRestartFailureRecoversPreviousProfileOnce(t *testing.T) {
 		t.Fatal("bounded recovery failed", starts, running)
 	}
 	s, _ := a.session()
-	if s.Profile != config.Defaults().Profiles["headless"] || s.Device != "SIM-1" || s.Stage != "SIM_READY" {
+	if s.Profile != config.Defaults().Profiles["headless"] || s.Device != "SIM-1" || s.Stage != "SIM_READY" || readViewer(t, viewPath) != "none" {
 		t.Fatal(s)
 	}
 	b, _ := os.ReadFile(filepath.Join(a.StateDir, "view-transition.json"))
@@ -340,7 +353,7 @@ func TestFailedQuiesceDoesNotShutdownAgain(t *testing.T) {
 	}
 	for _, args := range *calls {
 		v := strings.Join(args, " ")
-		if strings.Contains(v, "shutdown -h") || strings.HasSuffix(v, "macbox/macbox up") {
+		if strings.Contains(v, "shutdown -h") || strings.Contains(v, "reims-ctl start mac") {
 			t.Fatal("quiesce failure restarted guest", v)
 		}
 	}

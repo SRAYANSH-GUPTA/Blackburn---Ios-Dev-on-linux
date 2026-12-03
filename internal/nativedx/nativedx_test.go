@@ -276,8 +276,8 @@ func TestProxies(t *testing.T) {
 }
 
 func TestGuestCommandsAndLaunch(t *testing.T) {
-	ep := config.Endpoint{SSH: "macbox"}
-	wantDAP := []string{"ssh", "-T", "-o", "BatchMode=yes", "macbox", "xcrun", "lldb-dap"}
+	ep := config.Endpoint{SSH: "blackburn"}
+	wantDAP := []string{"ssh", "-T", "-o", "BatchMode=yes", "blackburn", "xcrun", "lldb-dap"}
 	if !reflect.DeepEqual(GuestDAPCommand(ep), wantDAP) {
 		t.Fatal("DAP command mismatch")
 	}
